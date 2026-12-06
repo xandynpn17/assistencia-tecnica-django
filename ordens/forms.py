@@ -247,6 +247,7 @@ class OrdemSerieForm(forms.ModelForm):
 
 
 class LinhaTrabalhoForm(forms.ModelForm):
+    quantidade_peca = forms.IntegerField(required=False, min_value=1, max_value=99999, label="Quantidade (peça em garantia)")
     local_armazenamento = forms.CharField(
         required=False,
         label="Local de armazenamento (opcional)",
@@ -270,6 +271,16 @@ class LinhaTrabalhoForm(forms.ModelForm):
         ]
         if ordem and not self.is_bound:
             self.fields["local_armazenamento"].initial = ordem.local_armazenamento or ""
+
+    def clean(self):
+        dados = super().clean()
+        if dados.get("status") == "pedir_peca_garantia":
+            descricao = (dados.get("descricao") or "").strip()
+            if not descricao:
+                self.add_error("descricao", "Descreva a peça que precisa ser solicitada.")
+            else:
+                dados["descricao"] = f"{dados.get('quantidade_peca') or 1} un. · {descricao}"
+        return dados
 
     class Meta:
         model = LinhaTrabalho

@@ -24,7 +24,7 @@ from ..services.dinheiro_fisico import (
     registrar_transferencia_entre_locais,
     saldo_local,
 )
-from ..services.fechamento_caixa import componentes_pagamento
+from ..services.fechamento_caixa import calcular_resumo_caixa, componentes_pagamento
 
 
 def _data_filtro(valor, padrao):
@@ -118,6 +118,7 @@ def dinheiro_fisico(request):
     empresa = obter_empresa_ativa(request, strict=True)
     garantir_locais_padrao(empresa)
     hoje = timezone.localdate()
+    caixa_aberto = Caixa.objects.filter(empresa=empresa, aberto=True).order_by("-data", "-id").first()
     data_inicio = _data_filtro(request.GET.get("data_inicio"), hoje - timedelta(days=30))
     data_fim = _data_filtro(request.GET.get("data_fim"), hoje)
     if data_inicio > data_fim:
@@ -125,7 +126,9 @@ def dinheiro_fisico(request):
 
     acao = request.POST.get("acao") if request.method == "POST" else ""
     transferencia_form = TransferenciaDinheiroFisicoForm(
-        request.POST if acao == "transferir" else None, empresa=empresa
+        request.POST if acao == "transferir" else None,
+        empresa=empresa,
+        caixa_atual=caixa_aberto,
     )
     saldo_corte_form = SaldoCorteDinheiroForm(
         request.POST if acao == "saldo_corte" else None, empresa=empresa
@@ -143,6 +146,7 @@ def dinheiro_fisico(request):
             registrar_transferencia_entre_locais(
                 empresa=empresa,
                 usuario=request.user,
+                caixa=caixa_aberto if transferencia_form.cleaned_data["tipo"] in {"sangria", "reforco"} else None,
                 chave=transferencia_form.cleaned_data["chave_idempotencia"],
                 **{k: transferencia_form.cleaned_data[k] for k in (
                     "origem", "destino", "valor", "tipo", "data_movimento", "descricao", "justificativa"
@@ -193,9 +197,22 @@ def dinheiro_fisico(request):
         mensagem = "; ".join(exc.messages) if hasattr(exc, "messages") else str(exc)
         messages.error(request, mensagem)
 
+    caixa_referencia = caixa_aberto or Caixa.objects.filter(empresa=empresa).order_by("-data", "-id").first()
+    saldo_gaveta = None
+    if caixa_referencia:
+        saldo_gaveta = (
+            calcular_resumo_caixa(caixa_referencia).dinheiro_esperado
+            if caixa_referencia.aberto
+            else Decimal(caixa_referencia.valor_contado_fisico or 0)
+        )
     locais = list(LocalDinheiroFisico.objects.filter(empresa=empresa, ativo=True))
     for local in locais:
-        local.saldo_calculado = saldo_local(local)
+        local.saldo_calculado = saldo_gaveta if local.tipo == "gaveta" and saldo_gaveta is not None else saldo_local(local)
+        local.saldo_origem = (
+            f"Caixa #{caixa_referencia.pk} {'aberto' if caixa_referencia.aberto else 'fechado'} em {caixa_referencia.data:%d/%m/%Y}"
+            if local.tipo == "gaveta" and caixa_referencia
+            else "Livro fisico auditado"
+        )
         local.fundo_troco = getattr(getattr(local, "configuracao_fundo_troco", None), "valor_alvo", None)
 
     return render(
@@ -208,6 +225,9 @@ def dinheiro_fisico(request):
             "data_fim": data_fim,
             "dias": _extrato_legado(empresa, data_inicio, data_fim),
             "locais": locais,
+            "caixa_aberto": caixa_aberto,
+            "caixa_aberto_em_data_anterior": bool(caixa_aberto and caixa_aberto.data != hoje),
+            "saldo_gaveta_aberta": saldo_gaveta if caixa_aberto else None,
             "operacoes": OperacaoDinheiroFisico.objects.filter(
                 empresa=empresa, data_movimento__range=(data_inicio, data_fim)
             ).prefetch_related("partidas__local")[:100],

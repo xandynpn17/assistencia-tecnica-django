@@ -2,6 +2,7 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from decimal import Decimal, InvalidOperation
 from datetime import timedelta
 import random
@@ -73,8 +74,13 @@ def _valor_servico_garantia_sugerido(ordem):
     if not marca:
         return None
     data_ref = ordem.data_abertura.date() if ordem.data_abertura else timezone.localdate()
-    regra = RegraGarantiaMarca.buscar_regra_vigente(marca, ordem.tipo_equipamento, data_ref=data_ref)
-    valor = Decimal(getattr(regra, "valor_mao_obra", 0) or getattr(marca, "valor_mao_obra_garantia", 0) or 0)
+    regra = RegraGarantiaMarca.buscar_regra_vigente(
+        marca, ordem.tipo_equipamento, data_ref=data_ref,
+        modelo=ordem.modelo_equipamento, linha_variante=ordem.linha_garantia,
+    )
+    if regra and regra.troca_obrigatoria and ordem.tipo_reparacao != "substituicao":
+        return None
+    valor = Decimal(regra.valor_mao_obra if regra else marca.valor_mao_obra_garantia)
     return valor if valor > 0 else None
 
 
@@ -246,14 +252,23 @@ def _aplicar_xframe_preview(request, response):
 # ==========================
 @role_required(ORDER_ROLES)
 def criar_orcamento(request, ordem_id):
-    ordem = get_object_or_404(OrdemServico, id=ordem_id)
+    empresa = obter_empresa_ativa(request, strict=False)
+    ordem = get_object_or_404(filtrar_queryset_empresa(OrdemServico.objects.all(), empresa), id=ordem_id)
     if not _garantir_ordem_editavel(request, ordem, "orcamento"):
         return _redirect_orcamento_na_os(ordem)
     bloqueio = _exigir_permissao_orcamento(request, ordem, "perm_orcamento_editar")
     if bloqueio:
         return bloqueio
+    if request.method == "POST" and request.POST.get("alternativa") == "1":
+        with transaction.atomic():
+            OrdemServico.objects.select_for_update().get(pk=ordem.pk)
+            alternativa, _ = Orcamento.objects.get_or_create(
+                ordem_servico=ordem, numero=2,
+                defaults={"cliente": ordem.cliente, "empresa": ordem.empresa, "descricao": "Orçamento alternativo"},
+            )
+        return redirect(f"{ordem.get_absolute_url()}?tab=orcamentos&orcamento={alternativa.pk}")
     orcamento, _ = Orcamento.objects.get_or_create(
-        ordem_servico=ordem,
+        ordem_servico=ordem, numero=1,
         defaults={"cliente": ordem.cliente, "empresa": ordem.empresa},
     )
     if orcamento.empresa_id != ordem.empresa_id:
@@ -437,6 +452,8 @@ def adicionar_item(request, orcamento_id):
 @role_required(ORDER_ROLES)
 def editar_item(request, item_id):
     item = get_object_or_404(ItemOrcamento, id=item_id)
+    if item.responsavel_cobranca == "fabricante" and not is_management_user(request.user):
+        raise PermissionDenied("A edição dos valores do fabricante é restrita à gestão.")
     if not _garantir_ordem_editavel(request, item.orcamento.ordem_servico, "orcamento_item"):
         if request.method == "POST":
             return _redirect_orcamento_na_os(item.orcamento.ordem_servico)
@@ -578,15 +595,17 @@ def aceitar_itens_orcamento(request, orcamento_id):
             messages.warning(request, "Selecione ao menos um item do orçamento da OS para aprovar.")
             return _redirect_orcamento_na_os(orc.ordem_servico)
 
-        resultado = FluxoOrcamentoService.aceitar_itens(orc, itens_ids, usuario=request.user)
-        migracao = FluxoOrcamentoService.migrar_itens_selecionados(
-            orc,
-            itens_ids,
-            usuario=request.user,
-            descricao_historico="{total} item(ns) aprovado(s) sincronizado(s) automaticamente com Serviços e Peças.",
-            usar_valor_liquido=True,
-            copiar_comissionavel=True,
-        )
+        try:
+            with transaction.atomic():
+                resultado = FluxoOrcamentoService.aceitar_itens(orc, itens_ids, usuario=request.user)
+                migracao = FluxoOrcamentoService.migrar_itens_selecionados(
+                    orc, itens_ids, usuario=request.user,
+                    descricao_historico="{total} item(ns) aprovado(s) sincronizado(s) automaticamente com Serviços e Peças.",
+                    usar_valor_liquido=True, copiar_comissionavel=True,
+                )
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(f"{orc.ordem_servico.get_absolute_url()}?tab=orcamentos&orcamento={orc.pk}")
         messages.success(
             request,
             f"{resultado.itens_processados} item(ns) aprovado(s); "
@@ -656,14 +675,14 @@ def migrar_para_servicos(request, orcamento_id):
             messages.warning(request, "Nenhum item do orçamento da OS foi selecionado para migração.")
             return _redirect_orcamento_na_os(ordem)
 
-        resultado = FluxoOrcamentoService.migrar_itens_selecionados(
-            orc,
-            itens_ids,
-            usuario=request.user,
-            criar_historico=True,
-            usar_valor_liquido=True,
-            copiar_comissionavel=True,
-        )
+        try:
+            resultado = FluxoOrcamentoService.migrar_itens_selecionados(
+                orc, itens_ids, usuario=request.user, criar_historico=True,
+                usar_valor_liquido=True, copiar_comissionavel=True,
+            )
+        except ValueError as exc:
+            messages.error(request, str(exc))
+            return redirect(f"{ordem.get_absolute_url()}?tab=orcamentos&orcamento={orc.pk}")
         if resultado.itens_nao_aprovados:
             messages.warning(request, "Somente itens aprovados do orçamento da OS podem ser migrados para Serviços & Peças.")
         if not resultado.itens_aprovados:
@@ -679,6 +698,15 @@ def migrar_para_servicos(request, orcamento_id):
 def imprimir_orcamento(request, pk):
     orcamento = get_object_or_404(Orcamento, pk=pk)
     ordem = orcamento.ordem_servico
+    itens_cliente = list(orcamento.itens.exclude(responsavel_cobranca="fabricante"))
+    subtotal_cliente = sum((item.total() for item in itens_cliente), Decimal("0.00"))
+    bruto_cliente = sum((item.subtotal() for item in itens_cliente), Decimal("0.00"))
+    desconto_geral = (
+        subtotal_cliente * orcamento.desconto_percentual / Decimal("100")
+        if orcamento.desconto_percentual > 0 else orcamento.desconto_valor
+    )
+    total_cliente = subtotal_cliente - min(subtotal_cliente, max(Decimal("0.00"), desconto_geral))
+    desconto_cliente = bruto_cliente - total_cliente
     empresa = obter_empresa_ativa(request, strict=False) or ordem.empresa
     config = _config_layout_para_request(request)
     layout_preset = resolve_layout_preset(config)
@@ -787,7 +815,7 @@ def imprimir_orcamento(request, pk):
             ],
             [
                 Paragraph("TOTAL FINAL", styles["OrcHeroLabel"]),
-                Paragraph(formatar_moeda_br(orcamento.valor_total), styles["OrcHeroValue"]),
+                Paragraph(formatar_moeda_br(total_cliente), styles["OrcHeroValue"]),
             ],
             [
                 Paragraph("VALIDADE", styles["OrcHeroLabel"]),
@@ -818,7 +846,7 @@ def imprimir_orcamento(request, pk):
     def _executive_investment():
         total_servicos = Decimal("0.00")
         total_pecas = Decimal("0.00")
-        for item in orcamento.itens.all():
+        for item in itens_cliente:
             if item.tipo_item == "peca":
                 total_pecas += item.total()
             else:
@@ -835,11 +863,11 @@ def imprimir_orcamento(request, pk):
                 ],
                 [
                     Paragraph("<b>Economia com Desconto</b>", styles["OrcLabel"]),
-                    Paragraph(formatar_moeda_br(orcamento.desconto_total_calculado()), styles["OrcValue"]),
+                    Paragraph(formatar_moeda_br(desconto_cliente), styles["OrcValue"]),
                 ],
                 [
                     Paragraph("<b>Total final para aprovação</b>", styles["OrcLabel"]),
-                    Paragraph(formatar_moeda_br(orcamento.total()), styles["OrcHeroValue"]),
+                    Paragraph(formatar_moeda_br(total_cliente), styles["OrcHeroValue"]),
                 ],
             ],
             colWidths=[usable_w - 4.6 * cm, 4.6 * cm],
@@ -876,7 +904,7 @@ def imprimir_orcamento(request, pk):
         Paragraph(f"<b>Validade:</b> {data_validade}", styles["OrcMeta"]),
         Paragraph(f"<b>Status:</b> {orcamento.get_status_display()}", styles["OrcMeta"]),
         Paragraph(f"<b>Tipo da OS:</b> {ordem.tipo_reparo or '-'}", styles["OrcMeta"]),
-        Paragraph(f"<b>Total final:</b> {formatar_moeda_br(orcamento.valor_total)}", styles["OrcMeta"]),
+        Paragraph(f"<b>Total final:</b> {formatar_moeda_br(total_cliente)}", styles["OrcMeta"]),
     ]
     if empresa and empresa.nome:
         header_right.insert(1, Paragraph(f"<b>Empresa:</b> {empresa.nome}", styles["OrcMeta"]))
@@ -968,7 +996,7 @@ def imprimir_orcamento(request, pk):
         Paragraph("<b>Unitário</b>", styles["OrcLabel"]),
         Paragraph("<b>Total</b>", styles["OrcLabel"]),
     ]]
-    for idx_item, item in enumerate(orcamento.itens.all(), start=1):
+    for idx_item, item in enumerate(itens_cliente, start=1):
         descricao_item = f"{escape(item.nome)} ({escape(item.get_tipo_item_display())})"
         desconto_item = item.desconto_calculado()
         detalhes_item = [descricao_item]
@@ -982,7 +1010,7 @@ def imprimir_orcamento(request, pk):
             Paragraph(formatar_moeda_br(item.valor_unitario), styles["OrcValue"]),
             Paragraph(formatar_moeda_br(item.total()), styles["OrcValue"]),
         ])
-    max_desc_len = max((len((item.nome or "").strip()) for item in orcamento.itens.all()), default=0)
+    max_desc_len = max((len((item.nome or "").strip()) for item in itens_cliente), default=0)
     qtd_w = max(1.6 * cm, min(2.0 * cm, layout_docs["orc_item_qtd_cm"] * cm))
     unit_w = max(2.1 * cm, min(2.9 * cm, layout_docs["orc_item_unit_cm"] * cm))
     total_w = max(2.1 * cm, min(2.9 * cm, layout_docs["orc_item_total_cm"] * cm))
@@ -1017,9 +1045,9 @@ def imprimir_orcamento(request, pk):
     ]))
     totais = Table(
         [
-            [Paragraph("Subtotal antes dos descontos", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(orcamento.subtotal_bruto_itens()), styles["OrcTotalValue"])],
-            [Paragraph("Descontos aplicados", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(orcamento.desconto_total_calculado()), styles["OrcTotalValue"])],
-            [Paragraph("Total Final", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(orcamento.total()), styles["OrcTotalValue"])],
+            [Paragraph("Subtotal antes dos descontos", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(bruto_cliente), styles["OrcTotalValue"])],
+            [Paragraph("Descontos aplicados", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(desconto_cliente), styles["OrcTotalValue"])],
+            [Paragraph("Total Final", styles["OrcTotalLabel"]), Paragraph(formatar_moeda_br(total_cliente), styles["OrcTotalValue"])],
         ],
         colWidths=[usable_w - (layout_docs["orc_total_col_cm"] * cm), layout_docs["orc_total_col_cm"] * cm],
     )

@@ -5,7 +5,7 @@ from django.db import transaction
 
 from caixa.services.comissoes import cancelar_comissoes_por_item, processar_evento_servico_finalizado
 from estoque.models import Produto, ReservaEstoque
-from ordens.models import LinhaTrabalho, ServicoPeca
+from ordens.models import LinhaTrabalho, OrdemServico, ServicoPeca
 
 from ..models import ItemOrcamento
 
@@ -68,6 +68,12 @@ class FluxoOrcamentoService:
     def aceitar_itens(orcamento, itens_ids, usuario=None):
         ordem = orcamento.ordem_servico
         with transaction.atomic():
+            OrdemServico.objects.select_for_update().get(pk=ordem.pk)
+            if (
+                ItemOrcamento.objects.filter(orcamento__ordem_servico=ordem, status="aprovado").exclude(orcamento=orcamento).exists()
+                or ordem.servicos_pecas.filter(item_orcamento__isnull=False).exclude(item_orcamento__orcamento=orcamento).exists()
+            ):
+                raise ValueError("Já existe outra proposta aprovada ou migrada. Revise os itens da proposta anterior antes de trocar.")
             itens = list(orcamento.itens.filter(id__in=itens_ids))
             for item in itens:
                 item.status = "aprovado"
@@ -227,6 +233,9 @@ class FluxoOrcamentoService:
         copiar_comissionavel=True,
     ):
         itens = list(itens.select_related("tecnico_responsavel"))
+        propostas = {item.orcamento_id for item in itens if item.status == "aprovado"}
+        if len(propostas) > 1:
+            raise ValueError("Há itens aprovados em propostas diferentes. Revise a alternativa escolhida antes de fechar.")
         itens_selecionados = len(itens)
         itens_aprovados = 0
         itens_nao_aprovados = 0

@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from configuracoes.models import ConfiguracaoSistema
 from configuracoes.permissions import CAIXA_FINANCIAL_ROLES, PERFORMANCE_VIEW_ROLES, role_required
+from configuracoes.services.tenant_guard import filtrar_queryset_empresa, obter_empresa_ativa
 from ordens.models import OrdemServico
 
 from ..models import (
@@ -26,6 +27,7 @@ from ..models import (
 )
 from ..services.comissao_status import ComissaoStatusError, aplicar_acao_comissao
 from ..services.comissoes import (
+    _data_pronto,
     _fontes_comissionaveis,
     obter_criterio_comissao_os,
     ordem_qualifica_comissao_servico,
@@ -34,6 +36,16 @@ from ..services.comissoes import (
     status_apuracao_comissao_os,
 )
 from .helpers import _base_comissao, _exportar_csv, _exportar_pdf_tabela, _fmt_decimal, _paginar_queryset, _parse_intervalo_datas, _querystring_sem_param
+
+
+def _colaboradores_comissao(request):
+    empresa = obter_empresa_ativa(request, strict=False)
+    colaboradores = get_user_model().objects.filter(is_active=True).filter(
+        Q(tipo_usuario__in=["adm", "gerente", "tecnico", "atendente"])
+        | Q(atua_como_tecnico=True)
+        | (Q(numero_vendedor__isnull=False) & ~Q(numero_vendedor=""))
+    )
+    return filtrar_queryset_empresa(colaboradores, empresa).order_by("username")
 
 
 def _ordem_tem_pagamento(ordem):
@@ -236,7 +248,15 @@ def _data_referencia_ordem(ordem, criterio="servicos_finalizados"):
         return valor
 
     criterio = _normalizar_criterio_desempenho(criterio)
+    if criterio in {"servicos_finalizados", "pronto_reparado"}:
+        criterio_empresa = obter_criterio_comissao_os(ConfiguracaoSistema.get_configuracao(empresa=ordem.empresa))
+        if criterio_empresa == ConfiguracaoSistema.COMISSAO_CRITERIO_ENTREGA_CONFIRMADA:
+            return _data_local(ordem.data_assinatura_saida)
+        if criterio_empresa == ConfiguracaoSistema.COMISSAO_CRITERIO_OS_PRONTO:
+            return _data_pronto(ordem) or _data_local(ordem.data_abertura)
     if criterio == "retirado_pago":
+        if ordem.data_assinatura_saida:
+            return _data_local(ordem.data_assinatura_saida)
         data_pagamento = getattr(ordem, "data_pagamento_referencia", None)
         if data_pagamento:
             return _data_local(data_pagamento)

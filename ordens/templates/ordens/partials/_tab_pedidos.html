@@ -12,7 +12,7 @@
         <div class="card-modern-body">
             <p class="small text-muted">A compra pode ser recebida diretamente como custo da OS ou entrar no estoque. Custos e documentos financeiros são internos e não aparecem para o cliente.</p>
             {% for pedido in pedidos_compra %}
-            <div class="border rounded p-3 mb-3">
+            <div class="border rounded p-3 mb-3" id="pedido-{{ pedido.pk }}">
                 <div class="d-flex justify-content-between align-items-start flex-wrap" style="gap:10px">
                     <div>
                         <h6 class="mb-1">{{ pedido.numero_oc|default:"OC sem número" }} — {{ pedido.titulo }}</h6>

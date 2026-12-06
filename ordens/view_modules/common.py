@@ -214,7 +214,10 @@ def enviar_notificacao(notif):
 def contexto_variaveis_mensagem(ordem, request=None):
     config = ConfiguracaoSistema.get_configuracao()
     empresa = ordem.empresa
-    orcamento = Orcamento.objects.filter(ordem_servico=ordem).prefetch_related("itens").order_by("-id").first()
+    propostas = Orcamento.objects.filter(ordem_servico=ordem).order_by("numero", "pk")
+    proposta_id = request.POST.get("orcamento_id", "") if request and request.method == "POST" else ""
+    orcamento = propostas.filter(pk=int(proposta_id)).first() if proposta_id.isdecimal() and len(proposta_id) <= 18 else None
+    orcamento = orcamento or propostas.first()
     linha_pronto = (
         LinhaTrabalho.objects.filter(ordem=ordem, status="pronto_contactado")
         .order_by("-criado_em")
@@ -225,10 +228,18 @@ def contexto_variaveis_mensagem(ordem, request=None):
         dias_parado = max((timezone.now() - linha_pronto.criado_em).days, 0)
 
     itens_orcamento = []
+    subtotal_cliente = Decimal("0.00")
+    bruto_cliente = Decimal("0.00")
+    desconto_geral = Decimal("0.00")
     if orcamento:
-        for item in orcamento.itens.all():
+        for item in orcamento.itens.exclude(responsavel_cobranca="fabricante"):
             tipo = "Serviço" if item.tipo_item == "servico" else "Peça"
             itens_orcamento.append(f"- {tipo}: {item.nome} x{item.quantidade}: R$ {item.total():.2f}")
+            subtotal_cliente += item.total()
+            bruto_cliente += item.subtotal()
+        desconto_geral = (subtotal_cliente * orcamento.desconto_percentual / Decimal("100")
+                          if orcamento.desconto_percentual > 0 else orcamento.desconto_valor)
+    total_cliente = subtotal_cliente - min(subtotal_cliente, max(Decimal("0.00"), desconto_geral))
     itens_orcamento_texto = "\n".join(itens_orcamento) if itens_orcamento else "- Nenhum item detalhado no orçamento."
 
     equipamento_partes = [
@@ -256,13 +267,13 @@ def contexto_variaveis_mensagem(ordem, request=None):
         "marca": ordem.marca_equipamento or "",
         "modelo": ordem.modelo_equipamento or "",
         "defeito": ordem.defeito or "",
-        "valor_orcamento": f"{(orcamento.valor_total if orcamento else Decimal('0.00')):.2f}",
-        "desconto_orcamento": f"{(orcamento.desconto_total_calculado() if orcamento else Decimal('0.00')):.2f}",
+        "valor_orcamento": f"{total_cliente:.2f}",
+        "desconto_orcamento": f"{bruto_cliente - total_cliente:.2f}",
         "prazo_reparo": "3 dias uteis",
         "prazo_diagnostico": "48h",
         "valor_diagnostico": "0.00",
         "servico_realizado": ordem.relatorio_tecnico or "",
-        "valor_final": f"{(orcamento.valor_total if orcamento else Decimal('0.00')):.2f}",
+        "valor_final": f"{total_cliente:.2f}",
         "garantia": "90 dias",
         "endereco_loja": empresa.endereco if empresa and empresa.endereco else "",
         "horario_funcionamento": "Comercial",

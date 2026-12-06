@@ -10,7 +10,7 @@ from django.db.models import Exists, OuterRef
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
-from configuracoes.permissions import CAIXA_FINANCIAL_ROLES, has_sensitive_permission, require_sensitive_permission, role_required
+from configuracoes.permissions import CAIXA_FINANCIAL_ROLES, has_sensitive_permission, is_management_user, require_sensitive_permission, role_required
 from configuracoes.services.tenant_guard import obter_empresa_ativa
 
 from ..forms import AporteCapitalForm, ConciliacaoBancariaGrupoForm, ConciliarExtratoForm, ContaBancariaForm, CriarMovimentoExtratoForm, EditarContaBancariaForm, FechamentoBancarioForm, ImportarExtratoForm, MovimentoSocioForm, TransferenciaTesourariaForm
@@ -260,6 +260,7 @@ def tratar_linha_extrato(request, linha_id):
     empresa = obter_empresa_ativa(request, strict=False)
     _garantir_categorias_financeiras_padrao(empresa)
     linha = get_object_or_404(LinhaExtratoBancario, pk=linha_id, empresa=empresa)
+    pode_alocar_garantia = is_management_user(request.user) and linha.status == "pendente" and linha.valor > 0
     valor_esperado = abs(linha.valor)
     tipo_esperado = "entrada" if linha.valor > 0 else "saida"
     correspondencias_exatas = movimentos_bancarios_disponiveis(
@@ -269,6 +270,23 @@ def tratar_linha_extrato(request, linha_id):
         )
     )
     possui_correspondencia_exata = correspondencias_exatas.exists()
+    if request.method == "POST" and request.POST.get("alocar_garantia") == "1":
+        from caixa.services.garantias import conciliar_repasse_fabricante
+
+        if not pode_alocar_garantia or possui_correspondencia_exata:
+            messages.error(request, "Este crédito não pode gerar um novo repasse. Confira se já existe um movimento para vincular.")
+        else:
+            try:
+                conciliar_repasse_fabricante(linha=linha, alocacoes=request.POST.get("alocacoes", ""), usuario=request.user)
+            except ValidationError as exc:
+                for mensagem in exc.messages:
+                    messages.error(request, mensagem)
+            except IntegrityError:
+                messages.error(request, "O repasse foi alterado por outra operação. Atualize a página.")
+            else:
+                messages.success(request, "Repasse conciliado e distribuído pelas OS.")
+                return _retorno_tesouraria(request)
+        return redirect(request.get_full_path())
     acao_criar = request.method == "POST" and request.POST.get("criar_movimento") == "1"
     acao_ignorar = request.method == "POST" and request.POST.get("ignorar") == "1"
     acao_conciliar = request.method == "POST" and not acao_criar and not acao_ignorar
@@ -342,6 +360,7 @@ def tratar_linha_extrato(request, linha_id):
         "linha": linha, "valor_esperado": valor_esperado, "form": form, "form_criar": form_criar,
         "sugestoes": sugerir_correspondencias(linha=linha, limite=5),
         "possui_correspondencia_exata": possui_correspondencia_exata,
+        "pode_alocar_garantia": pode_alocar_garantia,
         "painel_inicial": "novo" if form_criar.is_bound else ("ignorar" if acao_ignorar else "existente"),
         "menu_app": "caixa", "menu_sub": "tesouraria",
     })

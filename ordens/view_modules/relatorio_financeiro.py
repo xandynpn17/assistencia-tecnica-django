@@ -51,6 +51,10 @@ def montar_resumo_financeiro_relatorio(ordem):
     for item in itens_os:
         quantidade = _decimal(item.quantidade)
         item_orcamento = item.item_orcamento
+        if item.responsavel_cobranca == "fabricante" or (
+            item_orcamento is not None and item_orcamento.responsavel_cobranca == "fabricante"
+        ):
+            continue
         valor_unitario = _decimal(item.valor_unitario)
 
         if item_orcamento is not None:

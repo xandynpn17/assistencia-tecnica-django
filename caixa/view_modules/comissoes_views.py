@@ -430,10 +430,7 @@ def comissoes_tecnicos(request):
 
     comissoes_page = _paginar_queryset(request, comissoes_qs, per_page=120, page_param="page")
     querystring_paginacao = _querystring_sem_param(request, "page", "export")
-    tecnicos = get_user_model().objects.filter(
-        is_active=True,
-        tipo_usuario__in=["tecnico", "atendente"],
-    ).order_by("username")
+    tecnicos = _colaboradores_comissao(request)
 
     return render(
         request,
@@ -599,10 +596,7 @@ def meu_desempenho(request):
     percentual_pecas = max(percentual_pecas, Decimal("0.00"))
     percentual_vendas = max(percentual_vendas, Decimal("0.00"))
 
-    tecnicos = get_user_model().objects.filter(
-        is_active=True,
-        tipo_usuario__in=["tecnico", "atendente"],
-    ).order_by("username")
+    tecnicos = _colaboradores_comissao(request)
     comissoes_qs = Comissao.objects.select_related("tecnico", "ordem_servico", "item_orcamento", "produto").all()
     if somente_fechadas:
         comissoes_qs = comissoes_qs.filter(
@@ -638,9 +632,15 @@ def meu_desempenho(request):
         comissoes_qs = comissoes_qs.filter(filtro_vendas | Q(ordem_servico_id__in=ordens_paghas_ids_periodo))
     else:
         if periodo_valido and data_inicio:
-            comissoes_qs = comissoes_qs.filter(data_criacao__date__gte=data_inicio)
+            comissoes_qs = comissoes_qs.filter(
+                Q(dados_extras__data_producao__gte=data_inicio.isoformat())
+                | (Q(dados_extras__data_producao__isnull=True) & Q(data_criacao__date__gte=data_inicio))
+            )
         if periodo_valido and data_fim:
-            comissoes_qs = comissoes_qs.filter(data_criacao__date__lte=data_fim)
+            comissoes_qs = comissoes_qs.filter(
+                Q(dados_extras__data_producao__lte=data_fim.isoformat())
+                | (Q(dados_extras__data_producao__isnull=True) & Q(data_criacao__date__lte=data_fim))
+            )
 
     if filtro_aplicado and periodo_valido:
         comissoes = list(comissoes_qs.order_by("-data_criacao", "-id")[:500])
@@ -686,7 +686,7 @@ def meu_desempenho(request):
                 "data": comissao.data_criacao,
                 "referencia": _referencia_comissao_realizada(comissao),
                 "descricao": comissao.descricao or comissao.get_tipo_display(),
-                "valor": comissao.valor_base,
+                "valor": None if not pode_filtrar_tecnicos and comissao.ordem_servico and comissao.ordem_servico.eh_garantia_fabricante else comissao.valor_base,
                 "comissao": comissao.valor_comissao,
                 "status": comissao.status,
                 "tecnico": comissao.tecnico,
@@ -808,6 +808,8 @@ def meu_desempenho(request):
                 if not tecnico:
                     continue
                 if tecnico_id_filtro and tecnico.id != tecnico_id_filtro:
+                    continue
+                if ordem.eh_garantia_fabricante and not pode_filtrar_tecnicos:
                     continue
                 valor_item = Decimal(fonte.get("base") or 0)
                 if valor_item <= Decimal("0.00"):

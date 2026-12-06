@@ -7,6 +7,7 @@ from django.http import JsonResponse
 from django.utils.timezone import localtime
 
 from configuracoes.permissions import ORDER_ROLES, RoleRequiredMixin, require_sensitive_permission, role_required
+from configuracoes.services.tenant_guard import filtrar_queryset_empresa, obter_empresa_ativa
 
 from ..models import LinhaTrabalho, OrdemServico
 from ..services.os_policy_service import OSAccessPolicyService
@@ -79,7 +80,8 @@ def adicionar_linha(request, os_id):
         return JsonResponse({"success": False, "message": "Método inválido."}, status=400)
 
     try:
-        ordem = OrdemServico.objects.get(id=os_id)
+        empresa = obter_empresa_ativa(request, strict=False)
+        ordem = filtrar_queryset_empresa(OrdemServico.objects.all(), empresa).get(id=os_id)
         try:
             OSAccessPolicyService.ensure_can_edit(ordem, "linha", usuario=request.user)
         except ValueError as exc:
@@ -88,6 +90,13 @@ def adicionar_linha(request, os_id):
         status_linha = request.POST.get("status") or ordem.status
         status_os = OrdemServico.normalizar_status_os(status_linha)
         descricao = request.POST.get("descricao")
+        if status_os == "pedir_peca_garantia":
+            from ..forms import LinhaTrabalhoForm
+
+            form_peca = LinhaTrabalhoForm(request.POST, ordem=ordem)
+            if not form_peca.is_valid():
+                return JsonResponse({"success": False, "message": "Informe a descrição da peça e uma quantidade válida."}, status=400)
+            descricao = form_peca.cleaned_data["descricao"]
         local_novo = (request.POST.get("local_armazenamento") or "").strip()
 
         if status_os == "concluida":

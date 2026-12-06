@@ -58,7 +58,7 @@ def _ids_contas(request, rascunho=None):
     valores = request.POST.getlist("contas_ids") if request.method == "POST" else []
     if request.method != "POST":
         valores = (request.GET.get("contas") or "").split(",")
-        if not any(str(valor).strip() for valor in valores) and rascunho:
+        if "contas" not in request.GET and rascunho:
             valores = rascunho.contas_ids or []
     return sorted({int(valor) for valor in valores if str(valor).strip().isdigit()})
 
@@ -218,6 +218,8 @@ def checkout_agrupado(request):
         .order_by("cliente_nome", "vencimento", "id")
     )
     busca = (request.GET.get("q") or "").strip()
+    contas_ids = _ids_contas(request, rascunho=rascunho)
+    contas_selecionadas = list(contas_disponiveis.filter(id__in=contas_ids).order_by("id"))
     if busca:
         contas_disponiveis = contas_disponiveis.filter(
             Q(cliente_nome__icontains=busca)
@@ -227,8 +229,6 @@ def checkout_agrupado(request):
             | Q(ordem_servico__tipo_equipamento__icontains=busca)
         )
 
-    contas_ids = _ids_contas(request, rascunho=rascunho)
-    contas_selecionadas = list(contas_disponiveis.filter(id__in=contas_ids).order_by("id"))
     valores_contas = _valores_contas_checkout(request, contas_selecionadas, rascunho=rascunho)
     guia_informada = request.POST.get("guia_codigo") if request.method == "POST" else request.GET.get("guia")
     if not guia_informada and rascunho:
@@ -491,7 +491,9 @@ def checkout_agrupado(request):
                     messages.success(request, "Checkout agrupado concluido com sucesso.")
                     return redirect(f"{reverse('caixa:checkout_agrupado')}?sucesso={pagamento.pk}")
 
-    contas_lista = list(contas_disponiveis[:250])
+    contas_lista = contas_selecionadas + list(
+        contas_disponiveis.exclude(pk__in=[conta.pk for conta in contas_selecionadas])[:250]
+    )
     for conta_item in contas_lista:
         conta_item.valor_checkout = valores_contas.get(
             conta_item.pk,

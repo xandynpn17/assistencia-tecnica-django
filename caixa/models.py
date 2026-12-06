@@ -332,6 +332,20 @@ class OperacaoDinheiroFisico(models.Model):
         on_delete=models.PROTECT,
         related_name="operacoes_dinheiro_fisico",
     )
+    caixa = models.ForeignKey(
+        "Caixa",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="operacoes_dinheiro_fisico",
+    )
+    lancamento_caixa = models.OneToOneField(
+        "LancamentoCaixa",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="operacao_dinheiro_fisico",
+    )
     tipo = models.CharField(max_length=16, choices=TIPOS, db_index=True)
     data_movimento = models.DateField(db_index=True)
     descricao = models.CharField(max_length=255)
@@ -903,6 +917,7 @@ class CategoriaFinanceira(models.Model):
         ("estrutura_geral", "Estrutura geral da empresa"),
         ("somente_produtos", "Somente produtos"),
         ("somente_servicos", "Somente serviços"),
+        ("insumos_oficina", "Insumos compartilhados da oficina"),
         ("canal_venda", "Taxa de canal/maquininha"),
         ("estoque_cmv", "Compra de estoque/CMV"),
         ("tributo", "Tributo sobre vendas"),
@@ -3237,7 +3252,7 @@ class DREFechamento(models.Model):
     perdas_estoque = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     despesas_operacionais = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     resultado_operacional = models.DecimalField(max_digits=14, decimal_places=2, default=0)
-    margem = models.DecimalField(max_digits=9, decimal_places=4, default=0)
+    margem = models.DecimalField(max_digits=18, decimal_places=4, default=0)
     dados = models.JSONField(default=dict, blank=True)
     fechado_por = models.ForeignKey(
         settings.AUTH_USER_MODEL,

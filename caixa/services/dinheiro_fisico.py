@@ -44,12 +44,13 @@ def saldo_local(local, *, ate=None):
     return Decimal(entradas) - Decimal(saidas)
 
 
-def _validar_repeticao(operacao, *, empresa, tipo, data_movimento, descricao):
+def _validar_repeticao(operacao, *, empresa, tipo, data_movimento, descricao, caixa=None):
     if (
         operacao.empresa_id != empresa.pk
         or operacao.tipo != tipo
         or operacao.data_movimento != data_movimento
         or operacao.descricao != descricao
+        or operacao.caixa_id != getattr(caixa, "pk", None)
     ):
         raise ValidationError(
             "A chave desta operacao fisica ja foi usada com dados diferentes. Atualize a tela."
@@ -58,9 +59,10 @@ def _validar_repeticao(operacao, *, empresa, tipo, data_movimento, descricao):
 
 @transaction.atomic
 def registrar_transferencia_entre_locais(
-    *, empresa, origem, destino, valor, tipo, data_movimento, descricao, justificativa, usuario, chave
+    *, empresa, origem, destino, valor, tipo, data_movimento, descricao, justificativa, usuario, chave,
+    caixa=None,
 ):
-    from caixa.models import LocalDinheiroFisico, OperacaoDinheiroFisico, PartidaDinheiroFisico
+    from caixa.models import Caixa, LancamentoCaixa, LocalDinheiroFisico, OperacaoDinheiroFisico, PartidaDinheiroFisico
 
     _exigir_operacao_caixa(usuario)
     if tipo not in {"sangria", "reforco", "transferencia"}:
@@ -91,6 +93,7 @@ def registrar_transferencia_entre_locais(
             tipo=tipo,
             data_movimento=data_movimento,
             descricao=descricao,
+            caixa=caixa,
         )
         partidas = {(p.local_id, p.tipo, Decimal(p.valor)) for p in existente.partidas.all()}
         esperado = {(origem.pk, "saida", valor), (destino.pk, "entrada", valor)}
@@ -106,12 +109,43 @@ def registrar_transferencia_entre_locais(
         raise ValidationError("Um dos locais fisicos nao esta mais disponivel.")
     origem = locais[origem.pk]
     destino = locais[destino.pk]
-    if saldo_local(origem, ate=data_movimento) < valor:
+    caixa_bloqueado = None
+    saldo_disponivel = saldo_local(origem, ate=data_movimento)
+    if caixa is not None:
+        caixa_bloqueado = Caixa.objects.select_for_update().get(pk=caixa.pk)
+        if caixa_bloqueado.empresa_id != empresa.pk:
+            raise ValidationError("O caixa aberto nao pertence a empresa ativa.")
+        if not caixa_bloqueado.aberto:
+            raise ValidationError("O caixa foi fechado. Atualize a pagina antes de continuar.")
+        if caixa_bloqueado.data != data_movimento:
+            raise ValidationError(
+                f"A movimentacao deve usar a data do caixa aberto: {caixa_bloqueado.data:%d/%m/%Y}."
+            )
+        if tipo == "sangria":
+            from caixa.services.fechamento_caixa import calcular_resumo_caixa
+
+            saldo_disponivel = calcular_resumo_caixa(caixa_bloqueado).dinheiro_esperado
+    if saldo_disponivel < valor:
         raise ValidationError(
-            "O local de origem nao possui saldo fisico suficiente. Confira o saldo inicial de corte."
+            f"A origem possui apenas R$ {saldo_disponivel:.2f} disponiveis. Confira o caixa e o valor."
+        )
+    lancamento = None
+    if caixa_bloqueado is not None and tipo in {"sangria", "reforco"}:
+        lancamento = LancamentoCaixa.objects.create(
+            empresa=empresa,
+            caixa=caixa_bloqueado,
+            descricao=descricao[:200],
+            valor=valor,
+            tipo="saida" if tipo == "sangria" else "entrada",
+            natureza="transferencia",
+            data_competencia=data_movimento,
+            data_movimento=data_movimento,
+            usuario=usuario,
         )
     operacao = OperacaoDinheiroFisico.objects.create(
         empresa=empresa,
+        caixa=caixa_bloqueado,
+        lancamento_caixa=lancamento,
         tipo=tipo,
         data_movimento=data_movimento,
         descricao=descricao[:255],
@@ -182,7 +216,7 @@ def definir_fundo_troco(*, empresa, local, valor, usuario):
 
 @transaction.atomic
 def estornar_operacao_fisica(*, operacao, motivo, usuario):
-    from caixa.models import OperacaoDinheiroFisico
+    from caixa.models import LancamentoCaixa, OperacaoDinheiroFisico
 
     require_sensitive_permission(usuario, "perm_caixa_corrigir_lancamentos")
     motivo = (motivo or "").strip()
@@ -196,4 +230,14 @@ def estornar_operacao_fisica(*, operacao, motivo, usuario):
     operacao.estornada_em = timezone.now()
     operacao.motivo_estorno = motivo
     operacao.save(update_fields=["status", "estornada_por", "estornada_em", "motivo_estorno"])
+    if operacao.lancamento_caixa_id:
+        LancamentoCaixa.todos.filter(
+            pk=operacao.lancamento_caixa_id,
+            status="ativo",
+        ).update(
+            status="cancelado",
+            cancelado_por=usuario,
+            cancelado_em=timezone.now(),
+            motivo_cancelamento=motivo,
+        )
     return operacao

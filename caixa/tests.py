@@ -79,6 +79,7 @@ from caixa.services.dinheiro_fisico import (
     registrar_transferencia_entre_locais,
     saldo_local,
 )
+from caixa.services.fechamento_caixa import calcular_resumo_caixa
 from caixa.services.correcoes_retroativas import absorver_correcao, documentar_correcao_existente
 from caixa.services.creditos_fornecedores import criar_credito_fornecedor, receber_credito_fornecedor
 from caixa.services.rateios_fornecedores import adicionar_item_rateio, confirmar_rateio
@@ -1628,6 +1629,15 @@ class CaixaPermissoesTests(TestCase):
         self.assertEqual(tipos["BONUS_PRODUTO"], Decimal("4.00"))
 
         hoje = timezone.localdate().isoformat()
+        self.client.force_login(self.gerente)
+        resposta_comissoes = self.client.get(
+            reverse("caixa:comissoes_pagamento"),
+            {"tecnico": self.atendente.pk, "tipo": "VENDAS_BONUS", "status": "PENDENTE"},
+        )
+        self.assertEqual(resposta_comissoes.status_code, 200)
+        self.assertEqual(resposta_comissoes.context["total_registros"], 2)
+        self.assertEqual(resposta_comissoes.context["total_pendente"], Decimal("10.00"))
+        self.client.force_login(self.atendente)
         response_desempenho = self.client.get(
             reverse("caixa:meu_desempenho"),
             {
@@ -5658,6 +5668,11 @@ class CheckoutAgrupadoTests(TestCase):
         response_reabrir = self.client.get(reverse("caixa:checkout_agrupado"), {"rascunho": rascunho.id})
         self.assertEqual(response_reabrir.status_code, 200)
         self.assertEqual(response_reabrir.context["total_contas"], Decimal("45.00"))
+        response_busca = self.client.get(
+            reverse("caixa:checkout_agrupado"), {"rascunho": rascunho.id, "contas": "", "q": "OS-CHK-10"},
+        )
+        self.assertEqual(response_busca.status_code, 200)
+        self.assertEqual(response_busca.context["total_contas"], Decimal("0.00"))
 
     def test_checkout_adiciona_produto_diretamente(self):
         self.usuario.numero_vendedor = "77"
@@ -5865,12 +5880,45 @@ class CaixaMultiempresaTests(TestCase):
             empresa=self.empresa_b,
         )
 
+    def test_filtro_de_comissoes_lista_gestao_da_empresa_mesmo_sem_comissoes(self):
+        self.client.force_login(self.gerente_a)
+
+        for nome in ("comissoes_pagamento", "comissoes_tecnicos", "meu_desempenho"):
+            with self.subTest(tela=nome):
+                resposta = self.client.get(reverse(f"caixa:{nome}"))
+                self.assertEqual(resposta.status_code, 200)
+                self.assertIn(self.gerente_a, resposta.context["tecnicos"])
+                self.assertNotIn(self.gerente_b, resposta.context["tecnicos"])
+
     def test_empresas_podem_ter_caixa_aberto_no_mesmo_dia(self):
         caixa_a = Caixa.objects.create(empresa=self.empresa_a, aberto=True, saldo_inicial=Decimal("10.00"))
         caixa_b = Caixa.objects.create(empresa=self.empresa_b, aberto=True, saldo_inicial=Decimal("20.00"))
 
         self.assertNotEqual(caixa_a.id, caixa_b.id)
         self.assertEqual(Caixa.objects.filter(aberto=True).count(), 2)
+
+    def test_pagamento_de_comissoes_isola_consulta_e_lote_por_empresa(self):
+        self.client.force_login(self.gerente_a)
+        url = reverse("caixa:comissoes_pagamento")
+        hoje = timezone.localdate()
+        comissoes = [
+            Comissao.objects.create(
+                tecnico=gerente, tipo="COMISSAO_VENDAS", valor_comissao=Decimal(valor),
+                competencia=hoje.replace(day=1), chave_unica=f"empresa-vendas-{gerente.pk}",
+            )
+            for gerente, valor in [(self.gerente_a, "10.00"), (self.gerente_b, "90.00")]
+        ]
+        resposta = self.client.get(url, {"status": "PENDENTE", "tipo": "VENDAS_BONUS"})
+        self.assertEqual(resposta.status_code, 200)
+        self.assertEqual(resposta.context["total_pendente"], Decimal("10.00"))
+        resposta = self.client.post(url, {
+            "action": "liberar_lote", "comissao_ids": [item.pk for item in comissoes],
+        })
+        self.assertEqual(resposta.status_code, 302)
+        self.assertEqual(Comissao.objects.filter(status="GERADA").count(), 2)
+        self.assertEqual(self.client.post(url, {
+            "action": "liberar", "comissao_id": comissoes[1].pk,
+        }).status_code, 404)
 
     def test_dashboard_financeiro_isola_valores_por_empresa(self):
         caixa_a = Caixa.objects.create(empresa=self.empresa_a, aberto=True, saldo_inicial=Decimal("0.00"))
@@ -6401,6 +6449,36 @@ class ComissaoGarantiaServicoTests(TestCase):
             fechamento.save()
         with self.assertRaises(ValidationError):
             fechamento.delete()
+
+    def test_fechamento_dre_normaliza_precisao_dos_calculos(self):
+        from caixa.view_modules.auditoria import _normalizar_moeda_fechamento
+
+        self.client.force_login(self.gerente)
+        caixa = Caixa.objects.filter(aberto=True).first()
+        Pagamento.objects.create(caixa=caixa, valor=Decimal("3.00"), metodo="pix")
+        LancamentoCaixa.objects.create(
+            caixa=caixa,
+            descricao="Despesa para margem periodica",
+            valor=Decimal("1.00"),
+            tipo="saida",
+            natureza="operacional",
+            usuario=self.gerente,
+        )
+        hoje = timezone.localdate()
+        inicio = hoje.replace(day=1)
+        fim = hoje.replace(day=monthrange(hoje.year, hoje.month)[1])
+
+        response = self.client.post(
+            reverse("caixa:dre"),
+            {"data_inicio": inicio.isoformat(), "data_fim": fim.isoformat()},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        fechamento = DREFechamento.objects.get(competencia=inicio)
+        self.assertEqual(fechamento.despesas_operacionais, Decimal("1.00"))
+        self.assertEqual(fechamento.resultado_operacional, Decimal("2.00"))
+        self.assertEqual(fechamento.margem, Decimal("66.6667"))
+        self.assertEqual(_normalizar_moeda_fechamento(Decimal("1.23000")), Decimal("1.23"))
 
     def test_aging_receber_exibe_faixas_detalhadas(self):
         self.client.force_login(self.gerente)
@@ -7148,6 +7226,72 @@ class TesourariaFaseDoisTests(TestCase):
                 chave="sangria-sem-saldo",
             )
         self.assertFalse(OperacaoDinheiroFisico.objects.filter(chave_idempotencia="sangria-sem-saldo").exists())
+
+    def test_sangria_do_caixa_aberto_atualiza_gaveta_e_cofre_sem_virar_despesa(self):
+        gaveta = LocalDinheiroFisico.objects.create(
+            empresa=self.empresa, nome="Gaveta principal", codigo="gaveta-principal", tipo="gaveta"
+        )
+        cofre = LocalDinheiroFisico.objects.create(
+            empresa=self.empresa, nome="Cofre principal", codigo="cofre-principal", tipo="cofre"
+        )
+
+        operacao = registrar_transferencia_entre_locais(
+            empresa=self.empresa,
+            caixa=self.caixa,
+            origem=gaveta,
+            destino=cofre,
+            valor=Decimal("60.00"),
+            tipo="sangria",
+            data_movimento=self.caixa.data,
+            descricao="Sangria durante o turno",
+            justificativa="Custodia no cofre da empresa",
+            usuario=self.usuario,
+            chave="sangria-caixa-aberto-1",
+        )
+        repetida = registrar_transferencia_entre_locais(
+            empresa=self.empresa,
+            caixa=self.caixa,
+            origem=gaveta,
+            destino=cofre,
+            valor=Decimal("60.00"),
+            tipo="sangria",
+            data_movimento=self.caixa.data,
+            descricao="Sangria durante o turno",
+            justificativa="Custodia no cofre da empresa",
+            usuario=self.usuario,
+            chave="sangria-caixa-aberto-1",
+        )
+
+        self.assertEqual(repetida.pk, operacao.pk)
+        self.assertEqual(LancamentoCaixa.objects.filter(natureza="transferencia").count(), 1)
+        self.assertEqual(calcular_resumo_caixa(self.caixa).dinheiro_esperado, Decimal("40.00"))
+        self.assertEqual(saldo_local(cofre), Decimal("60.00"))
+        self.assertFalse(MovimentoFinanceiro.objects.exists())
+
+    def test_tela_sangria_resolve_caixa_gaveta_e_cofre_automaticamente(self):
+        self.client.force_login(self.usuario)
+        resposta_get = self.client.get(reverse("caixa:dinheiro_fisico"))
+
+        self.assertEqual(resposta_get.status_code, 200)
+        self.assertContains(resposta_get, f"Caixa aberto #{self.caixa.pk}")
+        resposta_post = self.client.post(
+            reverse("caixa:dinheiro_fisico"),
+            {
+                "acao": "transferir",
+                "tipo": "sangria",
+                "valor": "25.00",
+                "data_movimento": self.caixa.data.isoformat(),
+                "descricao": "Sangria simples pelo caixa do dia",
+                "justificativa": "Custodia no cofre principal",
+                "chave_idempotencia": "sangria-interface-1",
+            },
+        )
+
+        self.assertRedirects(resposta_post, reverse("caixa:dinheiro_fisico"))
+        operacao = OperacaoDinheiroFisico.objects.get(chave_idempotencia="sangria-interface-1")
+        self.assertEqual(operacao.caixa, self.caixa)
+        self.assertEqual(operacao.partidas.get(tipo="saida").local.tipo, "gaveta")
+        self.assertEqual(operacao.partidas.get(tipo="entrada").local.tipo, "cofre")
 
     def test_extrato_fisico_inclui_apenas_parcela_em_dinheiro_do_pagamento_misto(self):
         forma_pix = FormaPagamento.objects.create(

@@ -4,6 +4,8 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 from django.contrib import messages
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, DecimalField, ExpressionWrapper, F, Prefetch, Q, Sum
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -30,6 +32,18 @@ from .helpers import (
     _querystring_sem_param,
     _upsert_auditoria_garantia_ordem,
 )
+
+
+CENTAVOS_DRE = Decimal("0.01")
+QUATRO_CASAS_DRE = Decimal("0.0001")
+
+
+def _normalizar_moeda_fechamento(valor):
+    return Decimal(valor or 0).quantize(CENTAVOS_DRE)
+
+
+def _normalizar_margem_fechamento(valor):
+    return Decimal(valor or 0).quantize(QUATRO_CASAS_DRE)
 
 
 @role_required(CAIXA_FINANCIAL_ROLES)
@@ -265,6 +279,28 @@ def dre(request):
     )
     despesas_obrigacoes = max(Decimal("0.00"), obrigacoes_operacionais - custos_os_obrigacoes)
     despesas_operacionais = despesas_lancamentos + despesas_obrigacoes + compras_cartao_operacionais
+    compras_insumos = saidas_qs.filter(categoria__tratamento_rateio="insumos_oficina")
+    obrigacoes_insumos = ContaPagar.objects.filter(
+        empresa=empresa, categoria__tratamento_rateio="insumos_oficina",
+        natureza_economica="despesa_operacional", data_competencia__range=(data_inicio, data_fim),
+    ).exclude(status="cancelada")
+    if categoria_financeira_id.isdigit():
+        obrigacoes_insumos = obrigacoes_insumos.filter(categoria_id=int(categoria_financeira_id))
+    if centro_custo_id.isdigit():
+        obrigacoes_insumos = obrigacoes_insumos.filter(centro_custo_id=int(centro_custo_id))
+    total_insumos = (compras_insumos.aggregate(total=Sum("valor"))["total"] or Decimal("0.00")) + (
+        obrigacoes_insumos.aggregate(total=Sum("valor_total"))["total"] or Decimal("0.00")
+    )
+    diretos_insumos = CustoOrdemServico.objects.filter(empresa=empresa, estornado_em__isnull=True, estado="realizado").filter(
+        Q(lancamento_caixa__in=compras_insumos) | Q(conta_pagar__in=obrigacoes_insumos)
+    ).aggregate(total=Sum(F("quantidade") * F("custo_unitario")))["total"] or Decimal("0.00")
+    base_bancada = OrdemServico.objects.filter(empresa=empresa).filter(
+        Q(fechada=True, data_conclusao__date__range=(data_inicio, data_fim))
+        | Q(linhas_trabalho__status="em_andamento", linhas_trabalho__criado_em__date__range=(data_inicio, data_fim))
+    ).exclude(tipo_reparo="Encomenda").filter(
+        Q(linhas_trabalho__status="em_andamento") | ~Q(relatorio_tecnico="")
+    ).distinct().count()
+    insumos_rateaveis = max(Decimal("0.00"), total_insumos - diretos_insumos)
     cmv = cmv_estoque + custos_diretos_os
     lucro_bruto = receita_liquida - cmv
     resultado_operacional = lucro_bruto - perdas_estoque - despesas_operacionais
@@ -306,44 +342,55 @@ def dre(request):
             def _decimal_str(valor):
                 return str(valor or Decimal("0.00"))
 
-            DREFechamento.objects.create(
-                empresa=empresa,
-                competencia=data_inicio,
-                periodo_inicio=data_inicio,
-                periodo_fim=data_fim,
-                receita_bruta=receita_bruta,
-                receita_cliente=receita_cliente,
-                receita_garantia=receita_garantia,
-                impostos_estimados=impostos_estimados,
-                taxas_recebimento=taxas_recebimento,
-                cmv=cmv,
-                lucro_bruto=lucro_bruto,
-                perdas_estoque=perdas_estoque,
-                despesas_operacionais=despesas_operacionais,
-                resultado_operacional=resultado_operacional,
-                margem=margem,
-                fechado_por=request.user,
-                dados={
-                    "receita_liquida": _decimal_str(receita_liquida),
-                    "perdas_por_tipo": {chave: _decimal_str(valor) for chave, valor in perdas_por_tipo.items()},
-                    "despesas_por_centro": [
-                        {"nome": row["centro_custo__nome"] or "Sem centro de custo", "total": _decimal_str(row["total"])}
-                        for row in despesas_por_centro
-                    ],
-                    "despesas_por_categoria": [
-                        {"nome": row["categoria__nome"] or "Sem categoria", "total": _decimal_str(row["total"])}
-                        for row in despesas_por_categoria
-                    ],
-                    "receitas_por_forma": [
-                        {
-                            "nome": row["forma_pagamento__nome"] or row["metodo"] or "-",
-                            "total": _decimal_str(row["total"]),
-                        }
-                        for row in receitas_por_forma
-                    ],
-                },
-            )
-            messages.success(request, f"Competencia {data_inicio:%m/%Y} fechada com sucesso.")
+            try:
+                with transaction.atomic():
+                    DREFechamento.objects.create(
+                        empresa=empresa,
+                        competencia=data_inicio,
+                        periodo_inicio=data_inicio,
+                        periodo_fim=data_fim,
+                        receita_bruta=_normalizar_moeda_fechamento(receita_bruta),
+                        receita_cliente=_normalizar_moeda_fechamento(receita_cliente),
+                        receita_garantia=_normalizar_moeda_fechamento(receita_garantia),
+                        impostos_estimados=_normalizar_moeda_fechamento(impostos_estimados),
+                        taxas_recebimento=_normalizar_moeda_fechamento(taxas_recebimento),
+                        cmv=_normalizar_moeda_fechamento(cmv),
+                        lucro_bruto=_normalizar_moeda_fechamento(lucro_bruto),
+                        perdas_estoque=_normalizar_moeda_fechamento(perdas_estoque),
+                        despesas_operacionais=_normalizar_moeda_fechamento(despesas_operacionais),
+                        resultado_operacional=_normalizar_moeda_fechamento(resultado_operacional),
+                        margem=_normalizar_margem_fechamento(margem),
+                        fechado_por=request.user,
+                        dados={
+                            "receita_liquida": _decimal_str(_normalizar_moeda_fechamento(receita_liquida)),
+                            "perdas_por_tipo": {chave: _decimal_str(_normalizar_moeda_fechamento(valor)) for chave, valor in perdas_por_tipo.items()},
+                            "despesas_por_centro": [
+                                {"nome": row["centro_custo__nome"] or "Sem centro de custo", "total": _decimal_str(_normalizar_moeda_fechamento(row["total"]))}
+                                for row in despesas_por_centro
+                            ],
+                            "despesas_por_categoria": [
+                                {"nome": row["categoria__nome"] or "Sem categoria", "total": _decimal_str(_normalizar_moeda_fechamento(row["total"]))}
+                                for row in despesas_por_categoria
+                            ],
+                            "receitas_por_forma": [
+                                {
+                                    "nome": row["forma_pagamento__nome"] or row["metodo"] or "-",
+                                    "total": _decimal_str(_normalizar_moeda_fechamento(row["total"])),
+                                }
+                                for row in receitas_por_forma
+                            ],
+                        },
+                    )
+            except IntegrityError:
+                messages.info(request, "Esta competencia ja foi fechada por outra operacao.")
+            except ValidationError as exc:
+                detalhes = "; ".join(exc.messages) if hasattr(exc, "messages") else str(exc)
+                messages.error(
+                    request,
+                    f"Nao foi possivel fechar a competencia. Revise os valores calculados: {detalhes}",
+                )
+            else:
+                messages.success(request, f"Competencia {data_inicio:%m/%Y} fechada com sucesso.")
         return redirect(
             f"{redirect('caixa:dre').url}?data_inicio={data_inicio.isoformat()}&data_fim={data_fim.isoformat()}"
         )
@@ -500,6 +547,11 @@ def dre(request):
             "taxas_recebimento": taxas_recebimento,
             "receita_liquida": receita_liquida,
             "despesas_operacionais": despesas_operacionais,
+            "total_insumos_oficina": total_insumos,
+            "diretos_insumos_oficina": diretos_insumos,
+            "insumos_rateaveis": insumos_rateaveis,
+            "base_bancada": base_bancada,
+            "insumos_por_atendimento": insumos_rateaveis / base_bancada if base_bancada else None,
             "cmv": cmv,
             "cmv_estoque": cmv_estoque,
             "custos_diretos_os": custos_diretos_os,
@@ -1351,7 +1403,10 @@ def auditoria_operacional(request):
 
 
 @role_required(CAIXA_FINANCIAL_ROLES)
+@transaction.atomic
 def garantias_fabricante(request):
+    if not is_management_user(request.user):
+        raise PermissionDenied("A carteira de garantias é restrita à gestão.")
     empresa = obter_empresa_ativa(request, strict=False)
     if request.method == "POST":
         if request.POST.get("action") == "sincronizar":
@@ -1364,28 +1419,34 @@ def garantias_fabricante(request):
             messages.success(request, f"Sincronizacao concluida. Garantias processadas: {total_sync}.")
             return redirect("caixa:garantias_fabricante")
 
-        auditoria = get_object_or_404(AuditoriaGarantia, id=request.POST.get("auditoria_id"), ordem_servico__empresa=empresa)
-        valor_recebido_anterior = Decimal(auditoria.valor_recebido_fabricante or Decimal("0.00"))
+        auditoria = get_object_or_404(AuditoriaGarantia.objects.select_for_update(), id=request.POST.get("auditoria_id"), ordem_servico__empresa=empresa)
+        valor_recebido_anterior = max(
+            auditoria.valor_recebido_fabricante or Decimal("0.00"),
+            (auditoria.conta_receber.valor_original - auditoria.conta_receber.valor_aberto)
+            if auditoria.conta_receber_id and auditoria.conta_receber.status != "cancelada" else Decimal("0.00"),
+        )
         novo_status = (request.POST.get("status_faturamento") or "").strip()
         if novo_status in {"pendente", "enviado", "pago"}:
             auditoria.status_faturamento = novo_status
         valor_aprovado_raw = (request.POST.get("valor_aprovado_fabricante") or "").strip()
         valor_recebido_raw = (request.POST.get("valor_recebido_fabricante") or "").strip()
-        if valor_aprovado_raw:
-            try:
-                auditoria.valor_aprovado_fabricante = Decimal(valor_aprovado_raw)
-            except Exception:
-                messages.warning(request, "Valor aprovado invalido. Mantido o valor anterior.")
-        if valor_recebido_raw:
-            try:
-                auditoria.valor_recebido_fabricante = Decimal(valor_recebido_raw)
-            except Exception:
-                messages.warning(request, "Valor recebido invalido. Mantido o valor anterior.")
-        elif auditoria.status_faturamento == "pago" and Decimal(auditoria.valor_recebido_fabricante or Decimal("0.00")) <= Decimal("0.00"):
+        from django.forms import DecimalField
+
+        campo_valor = DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00"))
+        try:
+            if valor_aprovado_raw:
+                auditoria.valor_aprovado_fabricante = campo_valor.clean(valor_aprovado_raw.replace(",", "."))
+            if valor_recebido_raw:
+                auditoria.valor_recebido_fabricante = campo_valor.clean(valor_recebido_raw.replace(",", "."))
+        except ValidationError:
+            messages.error(request, "Confira os valores da garantia. Use valores positivos ou zero, com até dois centavos.")
+            return redirect("caixa:garantias_fabricante")
+        if not valor_recebido_raw and auditoria.status_faturamento == "pago" and not auditoria.valor_recebido_fabricante:
             auditoria.valor_recebido_fabricante = Decimal(
                 auditoria.valor_aprovado_fabricante or auditoria.valor_previsto_fabricante or Decimal("0.00")
             )
-        auditoria.referencia_faturamento = (request.POST.get("referencia_faturamento") or "").strip()
+        auditoria.valor_recebido_fabricante = max(auditoria.valor_recebido_fabricante, valor_recebido_anterior)
+        auditoria.referencia_faturamento = (request.POST.get("referencia_faturamento") or "").strip()[:80]
         auditoria.observacoes = (request.POST.get("observacoes") or "").strip()
         auditoria.save(
             update_fields=[
@@ -1410,13 +1471,6 @@ def garantias_fabricante(request):
             },
         )
         if conta:
-            conta.valor_aberto = max(
-                Decimal("0.00"),
-                Decimal(conta.valor_aprovado_garantia or Decimal("0.00"))
-                - Decimal(auditoria.valor_recebido_fabricante or Decimal("0.00")),
-            )
-            conta.atualizar_status_automatico()
-            conta.save(update_fields=["valor_aberto", "status", "atualizado_em"])
             if auditoria.conta_receber_id != conta.id:
                 auditoria.conta_receber = conta
                 auditoria.save(update_fields=["conta_receber", "atualizado_em"])
@@ -1546,6 +1600,10 @@ def garantias_fabricante(request):
         "caixa/garantias_fabricante.html",
         {
             "garantias": garantias[:300],
+            "garantias_sem_cobranca": OrdemServico.objects.filter(
+                empresa=empresa, tipo_reparo="Garantia", fechada=True,
+                auditoria_garantia__conta_receber__isnull=True,
+            ).order_by("-data_conclusao", "-pk")[:30],
             "fornecedores": filtrar_catalogo_empresa(FornecedorGarantia.objects.filter(ativo=True), empresa).order_by("nome"),
             "marcas": filtrar_catalogo_empresa(MarcaGarantia.objects.filter(ativo=True), empresa).order_by("nome"),
             "status_filtro": status_filtro,

@@ -1,5 +1,9 @@
 ﻿from django.contrib import messages
+import csv
+from io import StringIO
+
 from django.core.paginator import Paginator
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404, redirect, render
@@ -41,6 +45,7 @@ def marcas_fornecedores_impl(request):
     marca_em_edicao = None
     regra_em_edicao = None
     aba_ativa = (request.GET.get("aba") or "").strip()
+    importacao_regras = []
 
     if request.method == "POST":
         form_type = request.POST.get("form_type")
@@ -125,6 +130,62 @@ def marcas_fornecedores_impl(request):
             parceiro.delete()
             messages.success(request, "Parceiro excluido com sucesso.")
             return redirect("configuracoes:marcas_fornecedores")
+        elif form_type in {"regra_prever_csv", "regra_importar_csv"}:
+            aba_ativa = "marca-cad"
+            marca = get_object_or_404(MarcaGarantia, empresa=empresa, pk=request.POST.get("marca_id", "0"))
+            marca_form = MarcaGarantiaForm(instance=marca, empresa=empresa)
+            marca_em_edicao = marca
+            edit_marca_id = str(marca.pk)
+            texto = request.POST.get("tabela_mao_obra", "")
+            erros = []
+            formularios = []
+            if len(texto) > 64000:
+                erros.append("A tabela excede o limite de 64 mil caracteres.")
+            else:
+                try:
+                    leitor = csv.DictReader(StringIO(texto.lstrip("\ufeff")), delimiter=";", strict=True)
+                    if not {"tipo_produto", "valor_mao_obra", "inicio_vigencia"}.issubset(leitor.fieldnames or []):
+                        erros.append("Use as colunas tipo_produto, valor_mao_obra e inicio_vigencia.")
+                    else:
+                        for numero, row in enumerate(leitor, start=2):
+                            if numero > 201:
+                                erros.append("Importe no máximo 200 linhas por vez.")
+                                break
+                            if None in row or any(v is None for v in row.values()):
+                                erros.append(f"Linha {numero}: revise a quantidade de colunas.")
+                                continue
+                            dados = {chave: valor.strip() for chave, valor in row.items()}
+                            dados.update(marca=marca.pk, ativo=True)
+                            dados["modalidade_pagamento"] = dados.get("modalidade_pagamento") or "faturado"
+                            dados["prazo_pagamento_dias"] = dados.get("prazo_pagamento_dias") or "30"
+                            dados["valor_mao_obra"] = dados["valor_mao_obra"].replace(",", ".")
+                            dados["valor_mao_obra_tecnico"] = (dados.get("valor_mao_obra_tecnico") or "0").replace(",", ".")
+                            dados["troca_obrigatoria"] = dados.get("troca_obrigatoria", "").lower() in {"sim", "1", "true"}
+                            form = RegraGarantiaMarcaForm(dados, empresa=empresa)
+                            if form.is_valid():
+                                formularios.append(form)
+                            else:
+                                erros.append(f"Linha {numero}: " + " ".join(str(e) for lista in form.errors.values() for e in lista))
+                except csv.Error:
+                    erros.append("CSV inválido. Confira aspas e separadores.")
+            if not formularios and not erros:
+                erros.append("A tabela não contém linhas.")
+            if erros:
+                for erro in erros[:12]:
+                    messages.error(request, erro)
+            elif form_type == "regra_importar_csv":
+                try:
+                    with transaction.atomic():
+                        for form in formularios:
+                            form.save()
+                except IntegrityError:
+                    messages.error(request, "A tabela contém regras repetidas. Nenhuma linha foi gravada.")
+                else:
+                    _audit_catalogo(request, "tabela_garantia_importada", f"marca:{marca.pk}", depois={"linhas": len(formularios)})
+                    messages.success(request, f"{len(formularios)} regras de mão de obra cadastradas.")
+                    return redirect(f"{reverse('configuracoes:marcas_fornecedores')}?edit_marca={marca.pk}#tab-marca-cad")
+            else:
+                importacao_regras = [form.cleaned_data for form in formularios]
         elif form_type == "regra_add":
             aba_ativa = "marca-cad"
             marca_id_post = (request.POST.get("marca_id") or "").strip()
@@ -258,6 +319,8 @@ def marcas_fornecedores_impl(request):
             "marca_form": marca_form,
             "parceiro_form": parceiro_form,
             "regra_form": regra_form,
+            "importacao_regras": importacao_regras,
+            "tabela_mao_obra": request.POST.get("tabela_mao_obra", "")[:64000],
             "fornecedores": fornecedores_page,
             "marcas": marcas_page,
             "parceiros": parceiros_page,

@@ -322,6 +322,10 @@ def excluir_pagamento_com_justificativa(*, pagamento, usuario, justificativa):
                 )
                 conta.atualizar_status_automatico()
                 conta.save(update_fields=["valor_aberto", "status"])
+                if conta.tipo_origem == "garantia_fabricante" and pagamento.chave_idempotencia and pagamento.chave_idempotencia.startswith("garantia-extrato:"):
+                    from caixa.models import AuditoriaGarantia
+
+                    AuditoriaGarantia.objects.filter(conta_receber=conta, status_faturamento="pago").update(status_faturamento="enviado")
             recebimento.delete()
 
         vendas = list(

@@ -49,25 +49,56 @@ class TransferenciaDinheiroFisicoForm(forms.Form):
     tipo = forms.ChoiceField(
         choices=[("sangria", "Sangria para o cofre"), ("reforco", "Reforco de troco"), ("transferencia", "Outra transferencia")]
     )
-    origem = forms.ModelChoiceField(queryset=LocalDinheiroFisico.objects.none())
-    destino = forms.ModelChoiceField(queryset=LocalDinheiroFisico.objects.none())
+    origem = forms.ModelChoiceField(queryset=LocalDinheiroFisico.objects.none(), required=False)
+    destino = forms.ModelChoiceField(queryset=LocalDinheiroFisico.objects.none(), required=False)
     valor = forms.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
     data_movimento = forms.DateField(widget=forms.DateInput(format="%Y-%m-%d", attrs={"type": "date"}))
     descricao = forms.CharField(max_length=255, required=False)
     justificativa = forms.CharField(widget=forms.Textarea(attrs={"rows": 2}), required=False)
     chave_idempotencia = forms.CharField(widget=forms.HiddenInput())
 
-    def __init__(self, *args, empresa, **kwargs):
+    def __init__(self, *args, empresa, caixa_atual=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.empresa = empresa
+        self.caixa_atual = caixa_atual
         locais = LocalDinheiroFisico.objects.filter(empresa=empresa, ativo=True)
         self.fields["origem"].queryset = locais
         self.fields["destino"].queryset = locais
         if not self.is_bound:
-            self.fields["data_movimento"].initial = timezone.localdate()
+            gaveta = locais.filter(tipo="gaveta").first()
+            cofre = locais.filter(tipo="cofre").first()
+            self.fields["tipo"].initial = "sangria"
+            self.fields["origem"].initial = gaveta
+            self.fields["destino"].initial = cofre
+            self.fields["data_movimento"].initial = caixa_atual.data if caixa_atual else timezone.localdate()
             self.fields["chave_idempotencia"].initial = f"dinheiro-fisico:{uuid4().hex}"
 
     def clean(self):
         dados = super().clean()
+        tipo = dados.get("tipo")
+        if tipo in {"sangria", "reforco"}:
+            if not self.caixa_atual or not self.caixa_atual.aberto:
+                raise forms.ValidationError(
+                    "Abra o caixa do dia antes de registrar sangria ou reforco de troco."
+                )
+            gaveta = LocalDinheiroFisico.objects.filter(
+                empresa=self.empresa, ativo=True, tipo="gaveta"
+            ).first()
+            cofre = LocalDinheiroFisico.objects.filter(
+                empresa=self.empresa, ativo=True, tipo="cofre"
+            ).first()
+            if not gaveta or not cofre:
+                raise forms.ValidationError("Os locais padrao de gaveta e cofre nao estao disponiveis.")
+            dados["origem"], dados["destino"] = (
+                (gaveta, cofre) if tipo == "sangria" else (cofre, gaveta)
+            )
+            if dados.get("data_movimento") != self.caixa_atual.data:
+                self.add_error(
+                    "data_movimento",
+                    f"Use a data do caixa aberto: {self.caixa_atual.data:%d/%m/%Y}.",
+                )
+        elif tipo == "transferencia" and (not dados.get("origem") or not dados.get("destino")):
+            raise forms.ValidationError("Selecione a origem e o destino da transferencia.")
         if dados.get("origem") and dados.get("origem") == dados.get("destino"):
             raise forms.ValidationError("Origem e destino devem ser diferentes.")
         return dados

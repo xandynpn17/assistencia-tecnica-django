@@ -17,6 +17,8 @@ from configuracoes.permissions import has_sensitive_permission, is_management_us
 from configuracoes.services.tenant_guard import filtrar_queryset_empresa, obter_empresa_ativa
 from ..services import FechamentoOSService, ResumoOperacionalService
 from ..services.compras_os import estornar_recebimento_pedido_os, receber_pedido_os
+from ..services.fechamento_os import _total_pagamentos_liquidados
+from caixa.models import Comissao, ContaReceber
 
 # Reexporta nomes compartilhados, incluindo helpers internos.
 globals().update({name: getattr(_support, name) for name in dir(_support) if not name.startswith("__")})
@@ -54,12 +56,20 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         ordem = self.object
+        context["pode_alterar_tipo_os"] = is_management_user(self.request.user)
+        context["tipos_reparo_os"] = OrdemServico.TIPO_REPARO_CHOICES
 
 
-        orcamento, _ = Orcamento.objects.get_or_create(
-            ordem_servico=ordem,
-            defaults={"cliente": ordem.cliente, "descricao": "Orçamento", "empresa": ordem.empresa}
-        )
+        orcamentos = ordem.orcamentos.order_by("numero", "pk")
+        selecionado = self.request.GET.get("orcamento", "")
+        orcamento = orcamentos.filter(pk=int(selecionado)).first() if selecionado.isdecimal() and len(selecionado) <= 18 else None
+        orcamento = orcamento or orcamentos.first()
+        if orcamento is None:
+            orcamento, _ = Orcamento.objects.get_or_create(
+                ordem_servico=ordem, numero=1,
+                defaults={"cliente": ordem.cliente, "descricao": "Orçamento", "empresa": ordem.empresa},
+            )
+        context["alternativas_orcamento"] = orcamentos
         if orcamento.empresa_id != ordem.empresa_id:
             orcamento.empresa = ordem.empresa
             orcamento.save(update_fields=["empresa"])
@@ -122,12 +132,17 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
         )
         context["taloes_os"] = ordem.taloes.select_related("criado_por", "pagamento").all()
         context["empresa_talao"] = empresa_documentos
-        context["total_os"] = sum(item.total() for item in context["itens"])
-        pagamentos_os = Pagamento.objects.filter(ordem_servico=ordem).order_by("-data")
+        context["total_os"] = sum(
+            (item.total() for item in context["itens"] if item.responsavel_cobranca == "cliente"),
+            Decimal("0.00"),
+        )
+        pagamentos_os = Pagamento.objects.filter(ordem_servico=ordem).exclude(
+            Q(forma_pagamento__codigo="garantia_fabricante") | Q(metodo="garantia_fabricante")
+        ).order_by("-data")
         total_pago = sum((p.valor for p in pagamentos_os), Decimal("0.00"))
         total_desconto = sum((p.desconto or Decimal("0.00") for p in pagamentos_os), Decimal("0.00"))
-        saldo_financeiro = max(Decimal("0.00"), context["total_os"] - total_pago - total_desconto)
-        if ordem.resultado_financeiro != "cobravel" or ordem.eh_garantia_fabricante:
+        saldo_financeiro = max(Decimal("0.00"), context["total_os"] - _total_pagamentos_liquidados(ordem))
+        if ordem.resultado_financeiro != "cobravel":
             saldo_financeiro = Decimal("0.00")
         referencias_pagamento = [ref for ref in pagamentos_os.values_list("referencia", flat=True) if ref]
 
@@ -137,10 +152,7 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
         context["saldo_financeiro_os"] = saldo_financeiro
         context["os_pago"] = (
             ordem.resultado_financeiro != "cobravel"
-            or ordem.eh_garantia_fabricante
-            or
-            context["total_os"] <= Decimal("0.00")
-            or total_pago + total_desconto >= context["total_os"]
+            or saldo_financeiro == Decimal("0.00")
         )
         context["resultado_financeiro_choices"] = OrdemServico.RESULTADO_FINANCEIRO_CHOICES
         context["referencias_pagamento"] = referencias_pagamento
@@ -168,18 +180,42 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
         context["destacar_adicionar_servico_peca"] = "adicionar_servico_peca" in acoes_destaque
         context["destacar_abrir_orcamento"] = "abrir_orcamento" in acoes_destaque
         context["destacar_abrir_pedido_compra"] = "abrir_pedido_compra" in acoes_destaque
+        context["pode_gerir_garantia"] = is_management_user(self.request.user)
         context["auditoria_garantia"] = (
             AuditoriaGarantia.objects.select_related("fornecedor", "marca", "regra_garantia")
             .filter(ordem_servico=ordem)
             .first()
+        ) if context["pode_gerir_garantia"] else None
+        if context["pode_gerir_garantia"] and ordem.eh_garantia_fabricante:
+            from caixa.view_modules.helpers import _dados_garantia_ordem
+
+            regra_garantia_os = _dados_garantia_ordem(ordem)
+            context["regra_garantia_os"] = regra_garantia_os
+            if not regra_garantia_os:
+                marca = ordem.marca_garantia
+                if not marca or not marca.ativo or not marca.parceira_garantia:
+                    context["pendencia_fabricante"] = "Identifique a marca parceira ou informe o valor confirmado."
+                else:
+                    context["pendencia_fabricante"] = "Confira o modelo, a linha, a vigência ou a condição de troca na tabela da marca."
+        comissoes_os = Comissao.objects.filter(ordem_servico=ordem).select_related("tecnico").exclude(status="CANCELADA")
+        if not context["pode_gerir_garantia"]:
+            comissoes_os = comissoes_os.filter(tecnico=self.request.user)
+        context["comissoes_os"] = comissoes_os.order_by("tecnico__username", "pk")
+        context["pode_registrar_custo_rapido"] = (
+            bool(ordem.empresa_id) and not ordem.fechada
+            and has_sensitive_permission(self.request.user, "perm_os_registrar_custo")
         )
+        if context["pode_registrar_custo_rapido"]:
+            pendentes = FechamentoOSService.pecas_com_custo_pendente(ordem)
+            for peca in pendentes:
+                peca.custo_sugerido = peca.custo_previsto_final or (
+                    peca.item_orcamento.custo_estimado_total() if peca.item_orcamento else None
+                )
+            context["pecas_custo_pendente"] = pendentes
 
 
 #orcamento
-        context["orcamento"], _ = Orcamento.objects.get_or_create(
-            ordem_servico=ordem,
-            defaults={"cliente": ordem.cliente, "empresa": ordem.empresa},
-        )
+        context["orcamento"] = orcamento
         if context["orcamento"].empresa_id != ordem.empresa_id:
             context["orcamento"].empresa = ordem.empresa
             context["orcamento"].save(update_fields=["empresa"])
@@ -199,13 +235,17 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
             stats_orcamento["quantidade_total"] += int(item.quantidade or 0)
             if item.status == "aprovado":
                 stats_orcamento["aprovados"] += 1
-                stats_orcamento["total_aprovado"] += item.total()
+                if context["pode_gerir_garantia"] or item.responsavel_cobranca != "fabricante":
+                    stats_orcamento["total_aprovado"] += item.total()
             elif item.status == "recusado":
                 stats_orcamento["recusados"] += 1
             else:
                 stats_orcamento["pendentes"] += 1
         context["orcamento_itens"] = itens_orcamento
         context["orcamento_stats"] = stats_orcamento
+        context["orcamento_oculta_valores_fabricante"] = not context["pode_gerir_garantia"] and any(
+            item.responsavel_cobranca == "fabricante" for item in itens_orcamento
+        )
         context["orcamento_tem_itens"] = stats_orcamento["total_itens"] > 0
         context["orcamento_tem_pendentes"] = stats_orcamento["pendentes"] > 0
         context["orcamento_tem_aprovados"] = stats_orcamento["aprovados"] > 0
@@ -383,6 +423,128 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
             messages.error(request, str(exc))
             return redirect(f"{self.object.get_absolute_url()}?tab={request.GET.get('tab', 'detalhes')}")
 
+        if form_type == "alterar_tipo_os":
+            if not is_management_user(request.user):
+                raise PermissionDenied
+            tipo = request.POST.get("tipo_reparo", "")
+            tipos = dict(OrdemServico.TIPO_REPARO_CHOICES)
+            destino = f"{self.object.get_absolute_url()}?tab=detalhes"
+            nota = request.POST.get("numero_nota_fiscal", "").strip()
+            linha_garantia = request.POST.get("linha_garantia", "").strip()
+            data_raw = request.POST.get("data_compra", "").strip()
+            try:
+                data_compra = parse_date(data_raw) if data_raw else None
+            except ValueError:
+                data_compra = None
+            if tipo not in tipos or len(nota) > 60 or len(linha_garantia) > 100 or (data_raw and not data_compra):
+                messages.error(request, "Confira o tipo, a data da compra e o número da nota.")
+                return redirect(destino)
+            if tipo == "Garantia" and (not data_compra or not nota):
+                messages.error(request, "Para garantia do fabricante, informe a data da compra e a nota fiscal.")
+                return redirect(destino)
+            with transaction.atomic():
+                ordem = OrdemServico.objects.select_for_update().get(pk=self.object.pk)
+                anterior = ordem.tipo_reparo
+                if tipo != anterior and (
+                    ordem.fechada
+                    or ContaReceber.objects.filter(ordem_servico=ordem).exclude(status="cancelada").exists()
+                    or Pagamento.objects.filter(ordem_servico=ordem).exists()
+                    or Comissao.objects.filter(ordem_servico=ordem).exclude(status="CANCELADA").exists()
+                ):
+                    messages.error(request, "A OS está fechada ou possui cobrança, pagamento ou comissão. Revise esses registros antes de mudar o tipo.")
+                    return redirect(destino)
+                if tipo == "Garantia de serviço" and not ordem.ordem_origem_garantia_id:
+                    messages.error(request, "Vincule a OS original antes de alterar para garantia de serviço.")
+                    return redirect(destino)
+                ordem.tipo_reparo = tipo
+                campos = ["tipo_reparo"]
+                if tipo == "Garantia":
+                    ordem.data_compra = data_compra
+                    ordem.numero_nota_fiscal = nota
+                    ordem.linha_garantia = linha_garantia
+                    campos.extend(["data_compra", "numero_nota_fiscal", "linha_garantia"])
+                ordem.save(update_fields=campos)
+                LinhaTrabalho.objects.create(
+                    ordem=ordem, status=ordem.status, usuario=request.user, tipo_evento="sistema",
+                    descricao=f"Tipo da OS: {tipos.get(anterior, anterior)} → {tipos[tipo]}."
+                    if anterior != tipo else "Dados da compra e da nota fiscal atualizados.",
+                )
+            messages.success(request, "Dados da OS atualizados.")
+            return redirect(destino)
+
+        if form_type == "ajustar_comissao_os":
+            if not is_management_user(request.user):
+                raise PermissionDenied
+            from django.forms import DecimalField
+
+            destino = f"{self.object.get_absolute_url()}?tab=servicos"
+            try:
+                valor = DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.00")).clean(
+                    request.POST.get("valor_comissao", "").strip().replace(",", ".")
+                )
+            except ValidationError:
+                messages.error(request, "Informe um valor de comissão válido.")
+                return redirect(destino)
+            with transaction.atomic():
+                comissao = get_object_or_404(
+                    Comissao.objects.select_for_update(),
+                    ordem_servico=self.object, pk=request.POST.get("comissao_id", "0"),
+                )
+                if comissao.status != "GERADA":
+                    messages.error(request, "Só é possível ajustar comissões previstas pela OS.")
+                    return redirect(destino)
+                anterior = comissao.valor_comissao
+                comissao.dados_extras = {
+                    **(comissao.dados_extras or {}),
+                    "ajuste_manual_os": True,
+                    "ajuste_manual_anterior": str(anterior),
+                    "ajuste_manual_usuario": request.user.pk,
+                }
+                comissao.valor_comissao = valor
+                comissao.save(update_fields=["valor_comissao", "dados_extras", "atualizado_em"])
+                _log_os(self.object, "edicao_critica", "Comissão prevista ajustada.",
+                        usuario=request.user, dados_extras={"comissao_id": comissao.pk})
+            messages.success(request, "Comissão prevista atualizada.")
+            return redirect(destino)
+
+        if form_type == "valor_manual_garantia":
+            if not is_management_user(request.user):
+                raise PermissionDenied
+            from django.forms import DecimalField
+            from caixa.services.garantias import upsert_auditoria_garantia_ordem
+
+            destino = f"{self.object.get_absolute_url()}?tab=servicos"
+            try:
+                valor = DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01")).clean(
+                    request.POST.get("valor_fabricante", "").strip().replace(",", ".")
+                )
+            except ValidationError:
+                messages.error(request, "Informe um valor de fabricante válido, maior que zero.")
+                return redirect(destino)
+            with transaction.atomic():
+                ordem = OrdemServico.objects.select_for_update().get(pk=self.object.pk)
+                if not ordem.eh_garantia_fabricante:
+                    messages.error(request, "Esta OS não é de garantia do fabricante.")
+                    return redirect(destino)
+                if ContaReceber.objects.filter(ordem_servico=ordem, tipo_origem="garantia_fabricante").filter(
+                    Q(recebimentos__isnull=False) | Q(status__in=["parcial", "paga"])
+                ).exists():
+                    messages.error(request, "Esta cobrança já tem baixa. Revise-a no financeiro.")
+                    return redirect(destino)
+                if ordem.fechada:
+                    upsert_auditoria_garantia_ordem(ordem, valor_manual=valor)
+                else:
+                    AuditoriaGarantia.objects.update_or_create(
+                        ordem_servico=ordem,
+                        defaults={"valor_aprovado_fabricante": valor},
+                    )
+                LinhaTrabalho.objects.create(
+                    ordem=ordem, status=ordem.status, usuario=request.user, tipo_evento="sistema",
+                    descricao="Valor administrativo do fabricante atualizado.",
+                )
+            messages.success(request, "Valor de garantia registrado.")
+            return redirect(destino)
+
         # Linha de trabalho
         if form_type == "linha":
             linha_form = LinhaTrabalhoForm(request.POST, ordem=self.object)
@@ -458,6 +620,46 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
                 )
                 messages.success(request, "Resultado financeiro atualizado.")
             return redirect(f"{self.object.get_absolute_url()}?tab=servicos")
+
+        elif form_type in {"confirmar_custo_peca", "insumo_rapido"}:
+            require_sensitive_permission(request.user, "perm_os_registrar_custo")
+            from django.forms import DecimalField
+
+            destino = f"{self.object.get_absolute_url()}?tab=servicos"
+            try:
+                valor = DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.00")).clean(
+                    request.POST.get("valor", "").strip().replace(",", ".")
+                )
+            except ValidationError:
+                messages.error(request, "Informe o custo total em reais, com até duas casas decimais.")
+                return redirect(destino)
+            descricao = request.POST.get("descricao", "").strip()
+            with transaction.atomic():
+                ordem = OrdemServico.objects.select_for_update().get(pk=self.object.pk)
+                if ordem.fechada or not ordem.empresa_id:
+                    messages.error(request, "O registro rápido exige uma OS aberta vinculada à empresa.")
+                    return redirect(destino)
+                item = None
+                if form_type == "confirmar_custo_peca":
+                    item = next((p for p in FechamentoOSService.pecas_com_custo_pendente(ordem)
+                                 if str(p.pk) == request.POST.get("item_id")), None)
+                    if not item:
+                        messages.info(request, "A peça já tem custo confirmado ou não está disponível.")
+                        return redirect(destino)
+                    descricao = f"Custo confirmado · {item.nome}"
+                if not descricao or len(descricao) > 180:
+                    messages.error(request, "Informe uma descrição de até 180 caracteres.")
+                    return redirect(destino)
+                custo = CustoOrdemServico.objects.create(
+                    empresa=ordem.empresa, ordem=ordem, servico_peca=item,
+                    item_orcamento=item.item_orcamento if item else None,
+                    tipo="peca" if item else "insumo", origem="manual",
+                    descricao=descricao, quantidade=1, custo_unitario=valor, criado_por=request.user,
+                )
+                _log_os(ordem, "edicao_critica", f"Custo interno registrado: {descricao}.",
+                        usuario=request.user, dados_extras={"custo_os_id": custo.pk})
+            messages.success(request, "Custo interno registrado.")
+            return redirect(destino)
 
         # Custos internos: nunca são enviados aos documentos do cliente.
         elif form_type == "custo_os":
@@ -552,12 +754,11 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
                             if marca:
                                 data_ref = self.object.data_abertura.date() if self.object.data_abertura else timezone.localdate()
                                 regra = RegraGarantiaMarca.buscar_regra_vigente(
-                                    marca, self.object.tipo_equipamento, data_ref=data_ref
+                                    marca, self.object.tipo_equipamento, data_ref=data_ref,
+                                    modelo=self.object.modelo_equipamento, linha_variante=self.object.linha_garantia,
                                 )
                                 item.valor_unitario = Decimal(
-                                    getattr(regra, "valor_mao_obra", 0)
-                                    or marca.valor_mao_obra_garantia
-                                    or 0
+                                    regra.valor_mao_obra if regra else marca.valor_mao_obra_garantia
                                 )
                         tipo_reparo = (self.object.tipo_reparo or "").strip().lower()
                         if tipo_reparo.startswith("garantia de servi"):
@@ -820,16 +1021,15 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
             elif resultado.total_os > Decimal("0.00"):
                 messages.success(
                     request,
-                    f"OS finalizada! Continue no Caixa para registrar o pagamento de {resultado.total_os:.2f}.",
+                    f"OS finalizada! Saldo do cliente: R$ {resultado.saldo_cliente:.2f}.",
                 )
             else:
                 messages.success(request, "OS finalizada sem valor a receber. Nenhum pagamento foi gerado.")
             if (
                 request.POST.get("ir_caixa") == "1"
-                and resultado.total_os > Decimal("0.00")
-                and not self.object.eh_garantia_fabricante
+                and resultado.saldo_cliente > Decimal("0.00")
             ):
-                return redirect(f"{reverse('caixa:registrar_pagamento')}?os={self.object.id}&valor={resultado.total_os:.2f}")
+                return redirect(f"{reverse('caixa:registrar_pagamento')}?os={self.object.id}&valor={resultado.saldo_cliente:.2f}")
             return redirect(f"{self.object.get_absolute_url()}?tab=servicos")
 
         elif form_type == "enviar_mensagem_modelo":
@@ -1302,6 +1502,9 @@ class DetalhesOrdemView(RoleRequiredMixin, DetailView):
                 update_fields.append("assinatura_saida_imagem")
             self.object.save(update_fields=update_fields)
 
+            from caixa.services.comissoes import processar_evento_servico_finalizado
+
+            processar_evento_servico_finalizado(self.object)
             LinhaTrabalho.objects.create(
                 ordem=self.object,
                 status=self.object.status,

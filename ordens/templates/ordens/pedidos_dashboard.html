@@ -82,6 +82,10 @@
           <input type="text" id="os" name="os" value="{{ os_filtro }}" class="form-control" placeholder="Ex: OS-1001">
         </div>
         <div class="col-lg-3 col-md-6 mb-2">
+          <label for="fornecedorPedidos">Fornecedor</label>
+          <input type="search" id="fornecedorPedidos" name="fornecedor" value="{{ fornecedor_filtro }}" class="form-control">
+        </div>
+        <div class="col-lg-3 col-md-6 mb-2">
           <label for="tecnico">Técnico</label>
           <select id="tecnico" name="tecnico" class="form-control">
             <option value="">Todos</option>
@@ -191,6 +195,12 @@
     </div>
   </div>
   <div class="card-body table-responsive p-0">
+    {% if pode_agrupar_encomendas %}
+    <form method="post" id="agrupar-encomendas" class="p-2">
+      {% csrf_token %}<input type="hidden" name="acao" value="agrupar_encomendas">
+      <button class="btn btn-sm btn-outline-primary">Agrupar encomendas selecionadas</button>
+    </form>
+    {% endif %}
     <table class="table table-hover mb-0 pedidos-table">
       <thead>
         <tr>
@@ -209,7 +219,13 @@
         {% for pedido in pedidos %}
         <tr>
           <td class="pl-4" data-label="OC">
+            {% if pode_agrupar_encomendas and pedido.status == "aguardando_agrupar" and not pedido.lote_compra %}
+            <input form="agrupar-encomendas" type="checkbox" name="pedidos" value="{{ pedido.pk }}" aria-label="Incluir {{ pedido.numero_oc }} no lote">
+            {% endif %}
             <div class="pedido-title">{{ pedido.numero_oc|default:"-" }}</div>
+            {% if pedido.lote_compra %}<div class="pedido-meta">{{ pedido.lote_compra }}</div>{% endif %}
+            {% if pedido.fornecedor_nome %}<div class="pedido-meta">{{ pedido.fornecedor_nome }}</div>{% endif %}
+            {% if pedido.data_prevista %}<div class="pedido-meta">Prazo: {{ pedido.data_prevista|date:"d/m/Y" }}</div>{% endif %}
             <div class="pedido-meta">Criado por {{ pedido.criado_por|default:"sistema" }}</div>
           </td>
           <td data-label="OS">
@@ -236,7 +252,7 @@
               <input type="hidden" name="acao" value="reabrir">
               <button type="submit" class="btn btn-sm btn-outline-warning">Reabrir</button>
               {% else %}
-              <a href="{% url 'ordens:detalhes_ordem' pedido.ordem.id %}?tab=pedidos" class="btn btn-sm btn-outline-primary">Gerir</a>
+              <a href="{% url 'ordens:detalhes_ordem' pedido.ordem.id %}?tab=pedidos#pedido-{{ pedido.pk }}" class="btn btn-sm btn-outline-primary">Gerir</a>
               {% endif %}
             </form>
           </td>

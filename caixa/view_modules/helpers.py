@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.core.paginator import Paginator
+from django.db import transaction
 from django.db.models import F, Q, Sum
 from django.http import HttpResponse
 from django.shortcuts import redirect
@@ -550,12 +551,19 @@ def _dados_garantia_ordem(ordem):
             nome__iexact=nome_marca,
             ativo=True,
             parceira_garantia=True,
-        ).filter(Q(empresa=ordem.empresa) | Q(empresa__isnull=True)).first()
+        ).filter(Q(empresa=ordem.empresa) | Q(empresa__isnull=True)).order_by(
+            F("empresa_id").desc(nulls_last=True), "pk",
+        ).first()
     if not marca:
         return None
 
     data_ref = ordem.data_abertura.date() if ordem.data_abertura else timezone.localdate()
-    regra = RegraGarantiaMarca.buscar_regra_vigente(marca, ordem.tipo_equipamento, data_ref=data_ref)
+    regra = RegraGarantiaMarca.buscar_regra_vigente(
+        marca, ordem.tipo_equipamento, data_ref=data_ref,
+        modelo=ordem.modelo_equipamento, linha_variante=ordem.linha_garantia,
+    )
+    if regra and regra.troca_obrigatoria and ordem.tipo_reparacao != "substituicao":
+        return None
     if regra:
         valor_previsto = Decimal(regra.valor_mao_obra or 0)
         if valor_previsto <= 0:
@@ -630,6 +638,8 @@ def _garantir_conta_garantia(ordem, dados_garantia=None, ignorar_pagamento_id=No
         if valor_aprovado_informado > Decimal("0.00")
         else valor_previsto
     )
+    if valor_cobranca <= Decimal("0.00"):
+        return None
     valor_recebido_informado = Decimal(
         dados.get("valor_recebido_fabricante") or Decimal("0.00")
     )
@@ -642,7 +652,12 @@ def _garantir_conta_garantia(ordem, dados_garantia=None, ignorar_pagamento_id=No
     # A baixa manual da auditoria e um Pagamento de garantia podem representar o
     # mesmo recebimento. Usar o maior acumulado evita cobrar novamente sem somar
     # duas vezes o mesmo fato financeiro.
-    total_recebido = max(total_pago, valor_recebido_informado)
+    conta = ContaReceber.objects.filter(ordem_servico=ordem, tipo_origem="garantia_fabricante").order_by("-id").first()
+    total_baixas = (
+        conta.recebimentos.aggregate(total=Sum(F("valor") + F("desconto")))["total"]
+        if conta else None
+    )
+    total_recebido = max(total_pago, valor_recebido_informado, total_baixas or Decimal("0.00"))
     valor_aberto = max(Decimal("0.00"), valor_cobranca - total_recebido)
 
     regra = dados.get("regra")
@@ -656,7 +671,6 @@ def _garantir_conta_garantia(ordem, dados_garantia=None, ignorar_pagamento_id=No
     descricao = f"Garantia fabricante - {cliente_nome} - OS {ordem.numero_os}"
     referencia_cobranca = (dados.get("referencia_faturamento") or "").strip()
 
-    conta = ContaReceber.objects.filter(ordem_servico=ordem, tipo_origem="garantia_fabricante").order_by("-id").first()
     if not conta:
         conta = ContaReceber.objects.create(
             empresa=ordem.empresa,
@@ -744,8 +758,20 @@ def _base_comissao(ordem):
     return base_servico, base_peca
 
 
-def _upsert_auditoria_garantia_ordem(ordem):
+@transaction.atomic
+def _upsert_auditoria_garantia_ordem(ordem, *, valor_manual=None):
     dados = _dados_garantia_ordem(ordem)
+    auditoria_existente = AuditoriaGarantia.objects.select_for_update().filter(ordem_servico=ordem).first()
+    if not dados and valor_manual is None and auditoria_existente and auditoria_existente.valor_aprovado_fabricante > 0:
+        valor_manual = auditoria_existente.valor_aprovado_fabricante
+    if valor_manual is not None:
+        dados = {
+            "fornecedor": getattr(ordem.marca_garantia, "fornecedor", None),
+            "marca": ordem.marca_garantia,
+            "regra": None,
+            **(dados or {}),
+            "valor_previsto_fabricante": valor_manual,
+        }
     if not dados:
         return None
 
@@ -785,7 +811,7 @@ def _upsert_auditoria_garantia_ordem(ordem):
         auditoria.marca = dados["marca"]
         auditoria.regra_garantia = dados["regra"]
         auditoria.valor_previsto_fabricante = dados["valor_previsto_fabricante"]
-        if not auditoria.valor_aprovado_fabricante or auditoria.valor_aprovado_fabricante <= Decimal("0.00"):
+        if valor_manual is not None or not auditoria.valor_aprovado_fabricante or auditoria.valor_aprovado_fabricante <= Decimal("0.00"):
             auditoria.valor_aprovado_fabricante = dados["valor_previsto_fabricante"]
         auditoria.comissao_prevista_tecnica = comissao_prevista
         auditoria.data_base_cobranca = data_base_cobranca

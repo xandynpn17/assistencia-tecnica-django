@@ -98,6 +98,25 @@
             </div>
 
             {% if pode_ver_custos_os %}
+            {% if pode_registrar_custo_rapido %}
+            <div class="border rounded p-2 mb-2">
+                {% for peca in pecas_custo_pendente %}
+                <form method="post" class="form-inline mb-2">
+                    {% csrf_token %}<input type="hidden" name="form_type" value="confirmar_custo_peca">
+                    <input type="hidden" name="item_id" value="{{ peca.pk }}">
+                    <label for="custo-peca-{{ peca.pk }}" class="mr-2">{{ peca.nome }} · custo total</label>
+                    <input id="custo-peca-{{ peca.pk }}" name="valor" type="number" min="0" step="0.01" required value="{{ peca.custo_sugerido|floatformat:'2u' }}" class="form-control form-control-sm mr-2">
+                    <button class="btn btn-sm btn-outline-primary">Confirmar custo</button>
+                </form>
+                {% endfor %}
+                <form method="post" class="form-inline">
+                    {% csrf_token %}<input type="hidden" name="form_type" value="insumo_rapido">
+                    <input name="descricao" maxlength="180" required aria-label="Descrição do insumo" placeholder="Ex.: teclas do climatizador" class="form-control form-control-sm mr-2">
+                    <input name="valor" type="number" min="0" step="0.01" required aria-label="Custo total do insumo" placeholder="Valor total" class="form-control form-control-sm mr-2">
+                    <button class="btn btn-sm btn-outline-primary">Registrar insumo</button>
+                </form>
+            </div>
+            {% endif %}
             <div class="card border-info mb-3">
                 <div class="card-header bg-light d-flex justify-content-between align-items-center flex-wrap">
                     <div>
@@ -243,7 +262,7 @@
                 {% endif %}
             </div>
 
-            {% if ordem.tipo_reparo == 'Garantia' %}
+            {% if ordem.tipo_reparo == 'Garantia' and pode_gerir_garantia %}
             <div class="border rounded p-2 mb-2 bg-light small">
                 <h6 class="mb-2"><i class="fas fa-file-invoice-dollar mr-1"></i>Resumo Financeiro da Garantia</h6>
                 {% if auditoria_garantia %}
@@ -253,18 +272,51 @@
                 <p class="mb-1"><strong>Comissão prevista técnica:</strong> R$ {{ auditoria_garantia.comissao_prevista_tecnica|floatformat:2 }}</p>
                 <p class="mb-0"><strong>Status faturamento:</strong> {{ auditoria_garantia.get_status_faturamento_display }}</p>
                 {% else %}
-                <p class="mb-0 text-muted">{% if ordem.fechada %}Cobrança não gerada. Confira a marca parceira e o valor/regra de mão de obra da garantia.{% else %}Feche a OS para gerar a conta a receber do fabricante.{% endif %}</p>
+                {% if regra_garantia_os %}
+                <p class="mb-0">Previsão: R$ {{ regra_garantia_os.valor_previsto_fabricante|floatformat:2 }}{% if regra_garantia_os.regra %} · Regra {{ regra_garantia_os.regra.tipo_produto_label }}{% if regra_garantia_os.regra.linha_variante %} · {{ regra_garantia_os.regra.linha_variante }}{% endif %}{% if regra_garantia_os.regra.modelo_referencia %} · {{ regra_garantia_os.regra.modelo_referencia }}{% endif %}{% endif %}</p>
+                {% else %}
+                <p class="mb-0 text-muted"><strong>Faturamento pendente.</strong> {{ pendencia_fabricante }}</p>
                 {% endif %}
+                {% endif %}
+                <form method="post" class="d-flex align-items-end mt-2">
+                    {% csrf_token %}<input type="hidden" name="form_type" value="valor_manual_garantia">
+                    <div><label for="valor-manual-garantia">Valor do fabricante</label>
+                    <input id="valor-manual-garantia" name="valor_fabricante" type="number" min="0.01" step="0.01" required class="form-control form-control-sm"></div>
+                    <button type="submit" class="btn btn-sm btn-outline-primary ml-2">Salvar valor</button>
+                </form>
             </div>
             {% endif %}
 
+            {% if comissoes_os %}
+            <div class="border rounded p-2 mb-2">
+                <h6>Comissões da OS</h6>
+                <ul class="mb-1 pl-3">
+                    {% for comissao in comissoes_os %}
+                    <li>{{ comissao.tecnico }} · R$ {{ comissao.valor_comissao|floatformat:2 }} · {% if comissao.status == 'GERADA' %}Prevista{% else %}{{ comissao.get_status_display }}{% endif %}
+                    {% if pode_gerir_garantia and comissao.status == 'GERADA' %}
+                    <details class="d-inline-block ml-2"><summary>Ajustar comissão</summary>
+                        <form method="post" class="form-inline">
+                            {% csrf_token %}<input type="hidden" name="form_type" value="ajustar_comissao_os">
+                            <input type="hidden" name="comissao_id" value="{{ comissao.pk }}">
+                            <input type="number" min="0" step="0.01" name="valor_comissao" required aria-label="Novo valor de comissão" value="{{ comissao.valor_comissao|floatformat:'2u' }}" class="form-control form-control-sm mr-2">
+                            <button class="btn btn-sm btn-outline-primary">Salvar ajuste</button>
+                        </form>
+                    </details>
+                    {% endif %}</li>
+                    {% endfor %}
+                </ul>
+                {% if pode_gerir_garantia %}<a href="{% url 'caixa:comissoes_pagamento' %}?os={{ ordem.numero_os|urlencode }}">Pagamentos de comissões</a>{% else %}<a href="{% url 'caixa:meu_desempenho' %}">Meu desempenho</a>{% endif %}
+            </div>
+            {% endif %}
             {% if itens %}
             <div class="list-group mb-3">
                 {% for item in itens %}
                 <div class="list-group-item d-flex justify-content-between align-items-center py-2">
                     <div class="w-100">
                         <h6 class="mb-1">{{ item.nome }} <span class="badge badge-light border">{{ item.get_tipo_display }}</span></h6>
+                        {% if item.responsavel_cobranca != 'fabricante' or pode_gerir_garantia %}
                         <p class="mb-1 small">R$ {{ item.valor_unitario|floatformat:2 }} x {{ item.quantidade }} = R$ {{ item.total|floatformat:2 }}</p>
+                        {% endif %}
                         {% if item.produto_estoque %}
                         <small class="text-muted">Estoque vinculado: {{ item.produto_estoque.nome }}{% if item.ponto_operacional_reserva %} | Ponto {{ item.ponto_operacional_reserva.codigo }}{% elif item.produto_estoque.ponto_operacional %} | Ponto {{ item.produto_estoque.ponto_operacional.codigo }}{% endif %}{% if item.estoque_consumido_em %} | Baixado{% endif %}</small><br>
                         {% if ordem.tipo_reparo == 'Garantia' and not ordem.fechada %}

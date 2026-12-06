@@ -75,6 +75,25 @@
                             <div id="serie-feedback" class="small"></div>
                             <p class="mb-1 mt-2"><strong>Data da compra:</strong> {{ ordem.data_compra|date:"d/m/Y"|default:"Não informado" }}</p>
                             <p class="mb-1 text-break"><strong>Nº da nota fiscal:</strong> {{ ordem.numero_nota_fiscal|default:"Não informado" }}</p>
+                            {% if pode_alterar_tipo_os %}
+                            <details class="mt-2">
+                              <summary>Alterar tipo da OS ou dados da compra</summary>
+                              <form method="post" class="mt-2">
+                                {% csrf_token %}<input type="hidden" name="form_type" value="alterar_tipo_os">
+                                <label for="tipo-reparo-edicao">Tipo da OS</label>
+                                <select name="tipo_reparo" id="tipo-reparo-edicao" class="form-control form-control-sm">
+                                  {% for codigo, nome in tipos_reparo_os %}<option value="{{ codigo }}" {% if ordem.tipo_reparo == codigo %}selected{% endif %}>{{ nome }}</option>{% endfor %}
+                                </select>
+                                <label for="data-compra-edicao">Data da compra</label>
+                                <input type="date" name="data_compra" id="data-compra-edicao" value="{{ ordem.data_compra|date:'Y-m-d' }}" class="form-control form-control-sm">
+                                <label for="nota-edicao">Número da nota fiscal</label>
+                                <input name="numero_nota_fiscal" id="nota-edicao" maxlength="60" value="{{ ordem.numero_nota_fiscal }}" class="form-control form-control-sm">
+                                <label for="linha-garantia-edicao">Linha ou variante (garantia)</label>
+                                <input name="linha_garantia" id="linha-garantia-edicao" maxlength="100" value="{{ ordem.linha_garantia }}" class="form-control form-control-sm">
+                                <button type="submit" class="btn btn-sm btn-outline-primary mt-2">Salvar alteração</button>
+                              </form>
+                            </details>
+                            {% endif %}
                             <div class="border-top pt-2 mt-2 text-muted">
                                 <p class="mb-1 text-break">
                                     <strong>Processo anterior:</strong>

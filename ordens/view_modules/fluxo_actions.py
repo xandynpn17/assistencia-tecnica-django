@@ -1,33 +1,29 @@
 ﻿from decimal import Decimal
 
+from uuid import uuid4
+
+from django.db import transaction
 from django.db.models import Prefetch
 from django.core.exceptions import PermissionDenied
 
 from . import fluxo_support as _support
-from caixa.models import Pagamento
 from orcamentos.models import ItemOrcamento
-from configuracoes.permissions import require_sensitive_permission
+from configuracoes.permissions import has_sensitive_permission, require_sensitive_permission
 from configuracoes.services.documentos import normalizar_cnpj
 from ..models import OrdemAlerta
 from ..services import FechamentoOSService
+from ..services.fechamento_os import _total_pagamentos_liquidados
 
 # Reexporta nomes compartilhados, incluindo helpers internos.
 globals().update({name: getattr(_support, name) for name in dir(_support) if not name.startswith("__")})
 
 
-def _total_pago_ordem(ordem):
-    pagamentos_qs = Pagamento.objects.filter(ordem_servico=ordem)
-    return sum(
-        ((pag.valor or Decimal("0.00")) + (pag.desconto or Decimal("0.00")) for pag in pagamentos_qs),
-        Decimal("0.00"),
-    )
-
-
 def _total_autorizado_para_fechamento(ordem):
-    total_servicos = sum((item.total() for item in ordem.servicos_pecas.all()), Decimal("0.00"))
+    total_servicos = sum((item.total() for item in ordem.servicos_pecas.filter(responsavel_cobranca="cliente")), Decimal("0.00"))
     itens_aprovados_pendentes = ItemOrcamento.objects.filter(
         orcamento__ordem_servico=ordem,
         status="aprovado",
+        responsavel_cobranca="cliente",
     ).exclude(
         id__in=ordem.servicos_pecas.exclude(item_orcamento__isnull=True).values_list("item_orcamento_id", flat=True)
     )
@@ -218,6 +214,28 @@ def dashboard_pedidos_compra(request):
     os_filtro = (request.GET.get("os") or "").strip()
     quick_filter = (request.GET.get("quick") or "").strip()
     empresa = obter_empresa_ativa(request, strict=False)
+    fornecedor_filtro = (request.GET.get("fornecedor") or "").strip()[:160]
+    if request.method == "POST" and request.POST.get("acao") == "agrupar_encomendas":
+        require_sensitive_permission(request.user, "perm_os_registrar_custo")
+        valores = request.POST.getlist("pedidos")
+        ids = {int(v) for v in valores if v.isascii() and v.isdecimal() and len(v) <= 18}
+        with transaction.atomic():
+            pedidos_lote = list(PedidoCompra.objects.select_for_update().filter(
+                empresa=empresa, ordem__empresa=empresa, pk__in=ids, status="aguardando_agrupar", lote_compra="",
+            ).order_by("pk"))
+            fornecedores = {pedido.fornecedor_nome.strip().casefold() for pedido in pedidos_lote}
+            if not empresa or len(ids) < 2 or len(pedidos_lote) != len(ids) or len(fornecedores) != 1 or "" in fornecedores:
+                messages.error(request, "Selecione ao menos duas encomendas aguardando agrupar, ainda sem lote e com o mesmo fornecedor.")
+            else:
+                lote = f"COMPRA-{uuid4().hex[:12].upper()}"
+                PedidoCompra.objects.filter(pk__in=ids).update(lote_compra=lote)
+                LinhaTrabalho.objects.bulk_create([
+                    LinhaTrabalho(ordem=pedido.ordem, status=pedido.ordem.status, usuario=request.user,
+                                  tipo_evento="sistema", descricao=f"{pedido.numero_oc} incluído no lote {lote}.")
+                    for pedido in pedidos_lote
+                ])
+                messages.success(request, f"{lote} criado com {len(pedidos_lote)} encomendas.")
+        return redirect("ordens:dashboard_pedidos")
 
     pedidos_base = (
         filtrar_queryset_empresa(
@@ -237,12 +255,15 @@ def dashboard_pedidos_compra(request):
     if buscar:
         pedidos_base = pedidos_base.filter(
             Q(numero_oc__icontains=buscar)
+            | Q(lote_compra__icontains=buscar)
             | Q(titulo__icontains=buscar)
             | Q(ordem__numero_os__icontains=buscar)
             | Q(ordem__cliente__nome__icontains=buscar)
         )
     if os_filtro:
         pedidos_base = pedidos_base.filter(ordem__numero_os__icontains=os_filtro)
+    if fornecedor_filtro:
+        pedidos_base = pedidos_base.filter(fornecedor_nome__icontains=fornecedor_filtro)
     if tecnico_id.isdigit():
         pedidos_base = pedidos_base.filter(ordem__tecnico_responsavel_id=int(tecnico_id))
 
@@ -324,6 +345,8 @@ def dashboard_pedidos_compra(request):
         "quick_filters": quick_filters,
         "pedidos_total": pedidos.count(),
         "q": buscar,
+        "fornecedor_filtro": fornecedor_filtro,
+        "pode_agrupar_encomendas": has_sensitive_permission(request.user, "perm_os_registrar_custo"),
         "os_filtro": os_filtro,
         "tecnico_filtro": tecnico_id,
         "tecnicos": usuarios_tecnicos_qs(empresa=empresa),
@@ -473,14 +496,14 @@ def toggle_fechamento_os(request, pk):
         )
         if fechando:
             total_autorizado = _total_autorizado_para_fechamento(ordem)
-            if total_autorizado <= Decimal("0.00") and ordem.resultado_financeiro == "cobravel":
+            if total_autorizado <= Decimal("0.00") and ordem.resultado_financeiro == "cobravel" and not ordem.eh_garantia_fabricante:
                 ordem.resultado_financeiro = "sem_reparo"
                 ordem.motivo_sem_cobranca = ordem.motivo_sem_cobranca or "OS concluída sem valor a cobrar."
                 ordem.save(update_fields=["resultado_financeiro", "motivo_sem_cobranca"])
-            total_pago = _total_pago_ordem(ordem)
+            total_pago = _total_pagamentos_liquidados(ordem)
             saldo_faltante = (
                 max(Decimal("0.00"), total_autorizado - total_pago)
-                if ordem.resultado_financeiro == "cobravel" and not ordem.eh_garantia_fabricante
+                if ordem.resultado_financeiro == "cobravel"
                 else Decimal("0.00")
             )
             if saldo_faltante > Decimal("0.00") and not confirmar_financeiro:
@@ -525,12 +548,13 @@ def toggle_fechamento_os(request, pk):
         if (
             ordem.fechada
             and ordem.resultado_financeiro == "cobravel"
-            and not ordem.eh_garantia_fabricante
             and request.GET.get("ir_caixa") == "1"
-            and resultado.total_os > Decimal("0.00")
+            and resultado.saldo_cliente > Decimal("0.00")
         ):
             messages.success(request, "Ordem fechada. Redirecionando para registro de pagamento no Caixa.")
-            return redirect(f"{reverse('caixa:registrar_pagamento')}?os={ordem.id}&valor={resultado.total_os:.2f}")
+            if ordem.eh_garantia_fabricante and not resultado.atualizou_auditoria_garantia:
+                messages.warning(request, "Faturamento do fabricante pendente de configuração.")
+            return redirect(f"{reverse('caixa:registrar_pagamento')}?os={ordem.id}&valor={resultado.saldo_cliente:.2f}")
         _log_os(
             ordem,
             "alteracao_status",
@@ -548,7 +572,7 @@ def toggle_fechamento_os(request, pk):
             if resultado.atualizou_auditoria_garantia:
                 messages.success(
                     request,
-                    "Garantia fechada e lançada nas contas a receber do fabricante. Não foi criada cobrança para o cliente.",
+                    "Garantia fechada e lançada nas contas a receber do fabricante.",
                 )
             else:
                 messages.warning(
@@ -570,7 +594,8 @@ def toggle_fechamento_os(request, pk):
         return redirect(f"{ordem.get_absolute_url()}?tab=detalhes")
     except ValueError as e:
         messages.error(request, str(e))
-        return redirect(f"{ordem.get_absolute_url()}?tab=relatorio")
+        aba = "servicos" if "custo real" in str(e) else "relatorio"
+        return redirect(f"{ordem.get_absolute_url()}?tab={aba}")
 
 
 @role_required(ORDER_ROLES)

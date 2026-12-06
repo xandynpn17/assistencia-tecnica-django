@@ -195,11 +195,12 @@
             <option value="SERVICO" {% if tipo_filtro == 'SERVICO' %}selected{% endif %}>Serviços</option>
             <option value="PECA" {% if tipo_filtro == 'PECA' %}selected{% endif %}>Peças</option>
             <option value="COMISSAO_VENDAS" {% if tipo_filtro == 'COMISSAO_VENDAS' %}selected{% endif %}>Vendas</option>
+            <option value="VENDAS_BONUS" {% if tipo_filtro == 'VENDAS_BONUS' %}selected{% endif %}>Vendas e bônus de produto</option>
             <option value="BONUS" {% if tipo_filtro == 'BONUS' %}selected{% endif %}>Bônus</option>
           </select>
         </div>
         <div class="col-lg-3 col-md-6 mt-2">
-          <label>Critério do lote</label>
+          <label>Critério de produção</label>
           <select name="criterio" class="form-control">
             <option value="servicos_finalizados" {% if criterio_filtro == 'servicos_finalizados' %}selected{% endif %}>Serviços finalizados</option>
             <option value="retirado_pago" {% if criterio_filtro == 'retirado_pago' %}selected{% endif %}>Retirado e pago</option>
@@ -395,7 +396,7 @@
                     <tbody>
                       {% for c in secao.dados.linhas %}
                       <tr>
-                        <td>{{ c.data_criacao|date:"d/m/Y" }}</td>
+                        <td>{% if c.dados_extras.data_producao %}{{ c.dados_extras.data_producao|slice:"8:10" }}/{{ c.dados_extras.data_producao|slice:"5:7" }}/{{ c.dados_extras.data_producao|slice:":4" }}{% else %}{{ c.data_criacao|date:"d/m/Y" }}{% endif %}</td>
                         <td>{{ c.ordem_servico.numero_os|default:"-" }}</td>
                         <td>{{ c.descricao|default:"-" }}</td>
                         <td class="text-right">R$ {{ c.valor_base|floatformat:2 }}</td>

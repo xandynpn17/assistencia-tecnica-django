@@ -28,6 +28,7 @@
             <span class="badge text-bg-light">{{ local.codigo }}</span>
           </div>
           <div class="display-6 fw-semibold mt-3">R$ {{ local.saldo_calculado|floatformat:2 }}</div>
+          <div class="small text-muted">{{ local.saldo_origem }}</div>
           {% if local.fundo_troco != None %}<div class="small text-muted">Fundo de troco alvo: R$ {{ local.fundo_troco|floatformat:2 }}</div>{% endif %}
         </div>
       </div>
@@ -41,12 +42,26 @@
         <div class="card-header bg-white"><strong>Sangria ou reforco</strong></div>
         <div class="card-body">
           <p class="small text-muted">A operacao move dinheiro entre locais. Nao gera despesa, receita ou retirada de socio.</p>
+          {% if caixa_aberto %}
+          <div class="alert {% if caixa_aberto_em_data_anterior %}alert-warning{% else %}alert-success{% endif %} py-2">
+            <strong>Caixa aberto #{{ caixa_aberto.id }}</strong> · {{ caixa_aberto.data|date:'d/m/Y' }} ·
+            dinheiro disponivel na gaveta: <strong>R$ {{ saldo_gaveta_aberta|floatformat:2 }}</strong>
+            {% if caixa_aberto_em_data_anterior %}<br><small>Este caixa permanece aberto com data anterior. A movimentacao usara essa data operacional; confira se ele deveria ter sido fechado.</small>{% endif %}
+          </div>
+          {% else %}
+          <div class="alert alert-warning py-2"><strong>Nenhum caixa aberto.</strong> Abra o caixa para fazer sangria ou reforco.</div>
+          {% endif %}
           <form method="post" class="row g-3">
             {% csrf_token %}<input type="hidden" name="acao" value="transferir">
             {{ transferencia_form.chave_idempotencia }}
             <div class="col-md-4"><label class="form-label">Operacao</label>{{ transferencia_form.tipo }}</div>
-            <div class="col-md-4"><label class="form-label">Origem</label>{{ transferencia_form.origem }}</div>
-            <div class="col-md-4"><label class="form-label">Destino</label>{{ transferencia_form.destino }}</div>
+            <div class="col-md-8 d-flex align-items-end"><div id="rota-padrao" class="alert alert-light border py-2 mb-0 w-100"></div></div>
+            <div id="locais-transferencia" class="col-12">
+              <div class="row g-3">
+                <div class="col-md-6"><label class="form-label">Origem</label>{{ transferencia_form.origem }}</div>
+                <div class="col-md-6"><label class="form-label">Destino</label>{{ transferencia_form.destino }}</div>
+              </div>
+            </div>
             <div class="col-md-4"><label class="form-label">Valor</label>{{ transferencia_form.valor }}</div>
             <div class="col-md-4"><label class="form-label">Data</label>{{ transferencia_form.data_movimento }}</div>
             <div class="col-md-4"><label class="form-label">Descricao</label>{{ transferencia_form.descricao }}</div>
@@ -168,4 +183,23 @@
   #content select, #content input, #content textarea { max-width: 100%; }
   .card input, .card select, .card textarea { display:block; width:100%; padding:.45rem .65rem; border:1px solid #ced4da; border-radius:.5rem; }
 </style>
+<script>
+  (function () {
+    const tipo = document.getElementById("{{ transferencia_form.tipo.id_for_label }}");
+    const locais = document.getElementById("locais-transferencia");
+    const rota = document.getElementById("rota-padrao");
+    if (!tipo || !locais || !rota) return;
+    function atualizarRota() {
+      const valor = tipo.value;
+      locais.style.display = valor === "transferencia" ? "block" : "none";
+      rota.textContent = valor === "sangria"
+        ? "Origem automática: caixa aberto → cofre principal"
+        : valor === "reforco"
+          ? "Origem automática: cofre principal → caixa aberto"
+          : "Escolha os dois locais físicos abaixo.";
+    }
+    tipo.addEventListener("change", atualizarRota);
+    atualizarRota();
+  })();
+</script>
 {% endblock %}

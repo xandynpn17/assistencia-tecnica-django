@@ -2,13 +2,13 @@ from decimal import Decimal
 from urllib.parse import urlencode
 
 from django.contrib import messages
-from django.contrib.auth import get_user_model
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 
 from configuracoes.permissions import CAIXA_FINANCIAL_ROLES, require_sensitive_permission, role_required
+from configuracoes.services.tenant_guard import obter_empresa_ativa
 
 from ..forms import FaixaPremioMetaForm, RegraPremioMetaForm
 from ..models import Comissao, ComissaoLotePagamento, PremioColaboradorCompetencia, RegraComissaoTecnico, RegraPremioMeta
@@ -25,6 +25,7 @@ from .comissoes_core import (
 )
 from caixa.services.comissao_status import ComissaoStatusError, aplicar_acao_comissao
 from .helpers import _exportar_csv, _exportar_pdf_tabela, _fmt_decimal, _paginar_queryset, _parse_intervalo_datas, _querystring_sem_param
+from .comissoes_support import _colaboradores_comissao, _filtrar_comissoes_por_criterio
 
 
 @role_required(CAIXA_FINANCIAL_ROLES)
@@ -48,6 +49,20 @@ def comissoes_pagamento(request):
         return redirect("caixa:comissoes_pagamento")
 
     hoje = timezone.localdate()
+    colaboradores = _colaboradores_comissao(request)
+    empresa = obter_empresa_ativa(request, strict=False)
+    comissoes_empresa = Comissao.objects.all()
+    lotes_empresa = ComissaoLotePagamento.objects.all()
+    if empresa:
+        comissoes_empresa = comissoes_empresa.filter(
+            Q(ordem_servico__empresa=empresa)
+            | Q(ordem_servico__isnull=True, produto__empresa=empresa)
+            | Q(ordem_servico__isnull=True, produto__isnull=True, tecnico__empresa=empresa)
+        )
+        lotes_empresa = lotes_empresa.filter(
+            Q(comissoes__in=comissoes_empresa)
+            | Q(comissoes__isnull=True, criado_por__empresa=empresa)
+        ).distinct()
     competencia_ref = _normalizar_competencia(request.GET.get("competencia_mes"), request.GET.get("competencia_ano"), referencia=hoje)
 
     if request.method == "POST":
@@ -58,7 +73,7 @@ def comissoes_pagamento(request):
             if not tecnico_id.isdigit():
                 messages.warning(request, "Selecione um colaborador valido para salvar os percentuais.")
                 return _redirect_pos_post()
-            tecnico = get_user_model().objects.filter(id=int(tecnico_id), is_active=True).first()
+            tecnico = colaboradores.filter(id=int(tecnico_id)).first()
             if not tecnico:
                 messages.warning(request, "Colaborador nao encontrado.")
                 return _redirect_pos_post()
@@ -109,9 +124,9 @@ def comissoes_pagamento(request):
             if not ids:
                 messages.warning(request, "Selecione ao menos uma comissao para executar a acao em lote.")
                 return _redirect_pos_post()
-            comissoes_lote = list(Comissao.objects.filter(id__in=ids).order_by("id"))
-            if not comissoes_lote:
-                messages.warning(request, "Nenhuma comissao valida foi encontrada para o lote informado.")
+            comissoes_lote = list(comissoes_empresa.filter(id__in=ids).order_by("id"))
+            if len(comissoes_lote) != len(ids):
+                messages.warning(request, "O lote contém comissões indisponíveis para esta empresa.")
                 return _redirect_pos_post()
 
             if action == "prever_lote":
@@ -207,7 +222,7 @@ def comissoes_pagamento(request):
             return _redirect_pos_post()
 
         if action in {"liberar", "pagar", "cancelar"} and comissao_id:
-            comissao = get_object_or_404(Comissao, id=comissao_id)
+            comissao = get_object_or_404(comissoes_empresa, id=comissao_id)
             lote_pagamento = None
             if action == "pagar":
                 competencia_lote = comissao.competencia or _competencia_atual()
@@ -263,6 +278,7 @@ def comissoes_pagamento(request):
 
     competencia_ref = _normalizar_competencia(competencia_mes_raw, competencia_ano_raw, referencia=hoje)
     inicio_mes, fim_mes = _periodo_competencia(competencia_ref)
+    periodo_informado = bool(data_inicio_raw and data_fim_raw)
     if not data_inicio_raw:
         data_inicio_raw = inicio_mes.isoformat()
     if not data_fim_raw:
@@ -283,7 +299,8 @@ def comissoes_pagamento(request):
 
     if filtro_aplicado:
         data_inicio, data_fim = _parse_intervalo_datas(data_inicio_raw, data_fim_raw)
-        base_qs = Comissao.objects.select_related("tecnico", "ordem_servico", "item_orcamento", "produto", "lote_pagamento").all()
+        base_qs = comissoes_empresa.select_related("tecnico", "ordem_servico", "item_orcamento", "produto", "lote_pagamento")
+        base_qs = _filtrar_comissoes_por_criterio(base_qs, criterio_filtro)
         if tecnico_id and tecnico_id.isdigit():
             base_qs = base_qs.filter(tecnico_id=int(tecnico_id))
         if os_filtro:
@@ -292,11 +309,20 @@ def comissoes_pagamento(request):
             base_qs = base_qs.filter(tipo=tipo_filtro)
         elif tipo_filtro == "BONUS":
             base_qs = base_qs.filter(tipo__in=["BONUS_PRODUTO", "BONUS_RETIRADA", "BONUS_SERVICO"])
-        base_qs = base_qs.filter(competencia=competencia_ref)
+        elif tipo_filtro == "VENDAS_BONUS":
+            base_qs = base_qs.filter(tipo__in=["COMISSAO_VENDAS", "BONUS_PRODUTO"])
+        if not periodo_informado or not data_inicio or not data_fim:
+            base_qs = base_qs.filter(competencia=competencia_ref)
         if data_inicio:
-            base_qs = base_qs.filter(data_criacao__date__gte=data_inicio)
+            base_qs = base_qs.filter(
+                Q(dados_extras__data_producao__gte=data_inicio.isoformat())
+                | (Q(dados_extras__data_producao__isnull=True) & Q(data_criacao__date__gte=data_inicio))
+            )
         if data_fim:
-            base_qs = base_qs.filter(data_criacao__date__lte=data_fim)
+            base_qs = base_qs.filter(
+                Q(dados_extras__data_producao__lte=data_fim.isoformat())
+                | (Q(dados_extras__data_producao__isnull=True) & Q(data_criacao__date__lte=data_fim))
+            )
 
         comissoes_qs = base_qs
         if status_filtro == "PENDENTE":
@@ -309,10 +335,10 @@ def comissoes_pagamento(request):
 
         comissoes_ordenadas = comissoes_qs.order_by("tecnico__username", "-data_criacao", "-id")
         if exportar in {"csv", "pdf"}:
-            cabecalhos = ["Data", "OS", "Tecnico", "Tipo", "Base", "%", "Comissao", "Status", "Lote", "Fonte"]
+            cabecalhos = ["Data de referência", "OS", "Tecnico", "Tipo", "Base", "%", "Comissao", "Status", "Lote", "Fonte"]
             linhas = [
                 [
-                    c.data_criacao.strftime("%d/%m/%Y %H:%M") if c.data_criacao else "-",
+                    (c.dados_extras or {}).get("data_producao") or (c.data_criacao.strftime("%d/%m/%Y") if c.data_criacao else "-"),
                     getattr(c.ordem_servico, "numero_os", "") or "-",
                     getattr(c.tecnico, "username", "") or "-",
                     c.get_tipo_display() if hasattr(c, "get_tipo_display") else c.tipo,
@@ -392,8 +418,7 @@ def comissoes_pagamento(request):
                 {"chave": "bonus", "titulo": "Bonus", "dados": folha["bonus"]},
             ]
 
-    tecnicos = get_user_model().objects.filter(is_active=True, tipo_usuario__in=["tecnico", "atendente"]).order_by("username")
-    lotes_competencia_qs = ComissaoLotePagamento.objects.select_related("criado_por").order_by("-criado_em")
+    lotes_competencia_qs = lotes_empresa.select_related("criado_por").order_by("-criado_em")
     if filtro_aplicado:
         lotes_competencia_qs = lotes_competencia_qs.filter(competencia=competencia_ref)
     lotes_resumo = {
@@ -425,7 +450,7 @@ def comissoes_pagamento(request):
     if filtros_para_salvar:
         request.session[session_key] = filtros_para_salvar
     resumo_competencias_recentes = (
-        Comissao.objects.exclude(status="CANCELADA")
+        comissoes_empresa.exclude(status="CANCELADA")
         .values("competencia")
         .annotate(
             total=Sum("valor_comissao"),
@@ -441,7 +466,7 @@ def comissoes_pagamento(request):
         {
             "comissoes": comissoes_tabela,
             "comissoes_page": comissoes_tabela,
-            "tecnicos": tecnicos,
+            "tecnicos": colaboradores,
             "tecnico_filtro": tecnico_id,
             "status_filtro": status_filtro,
             "os_filtro": os_filtro,

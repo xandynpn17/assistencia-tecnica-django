@@ -59,6 +59,9 @@ class OrdemServico(models.Model):
         ('pendente_tecnico', 'Pendente Técnico'),
         ('pendente_cliente', 'Pendente cliente'),
         ('pendente_marca', 'Pendente Marca'),
+        ('pedir_peca_garantia', 'Pedir peça em garantia'),
+        ('peca_garantia_solicitada', 'Peça em garantia solicitada'),
+        ('peca_garantia_recebida', 'Peça em garantia recebida'),
         ('pendente_pecas', 'Pendente Peças'),
         ('pendente_orcamento', 'Pendente Orçamento'),
         ('orcamentado', 'Orçamentado'),
@@ -126,6 +129,7 @@ class OrdemServico(models.Model):
         related_name="ordens_servico",
     )
     modelo_equipamento = models.CharField(max_length=50)
+    linha_garantia = models.CharField(max_length=100, blank=True)
     numero_serie_equipamento = models.CharField(max_length=50, blank=True)
     equipamento_grupo = models.UUIDField(null=True, blank=True, db_index=True, help_text="Identificador interno atribuído após revisão humana do histórico.")
     local_armazenamento = models.CharField(max_length=200, blank=True)
@@ -552,6 +556,9 @@ class LinhaTrabalho(models.Model):
         ("pendente_pecas", "Pendente peças"),
         ("pendente_cliente", "Pendente cliente"),
         ("pendente_marca", "Pendente marca"),
+        ("pedir_peca_garantia", "Pedir peça em garantia"),
+        ("peca_garantia_solicitada", "Peça em garantia solicitada"),
+        ("peca_garantia_recebida", "Peça em garantia recebida"),
         ("orcamentado", "Orçamentado"),
         ("autorizado", "Autorizado"),
         ("pronto_envio_parceiro", "Pronto para envio parceiro"),
@@ -987,6 +994,7 @@ class PedidoCompra(models.Model):
     ]
     STATUS_CHOICES = [
         ("contactar", "Contactar"),
+        ("aguardando_agrupar", "Aguardando agrupar"),
         ("indisponivel", "Indisponível"),
         ("orcamentado", "Orçamentado"),
         ("pedido_incompleto", "Pedido incompleto"),
@@ -1023,6 +1031,7 @@ class PedidoCompra(models.Model):
         related_name="pedidos_compra_os",
     )
     numero_oc = models.CharField(max_length=20, unique=True, null=True, blank=True)
+    lote_compra = models.CharField(max_length=40, blank=True, db_index=True)
     titulo = models.CharField(max_length=120)
     tipo_peca = models.CharField(max_length=120, blank=True)
     descricao = models.TextField(blank=True)

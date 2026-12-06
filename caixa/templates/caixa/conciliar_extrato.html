@@ -79,6 +79,16 @@
     </div>
   </section>
 
+  {% if pode_alocar_garantia and not possui_correspondencia_exata %}
+  <details class="card mb-3"><summary class="card-header">Distribuir repasse do fabricante entre OS</summary>
+    <form method="post" class="card-body">
+      {% csrf_token %}<input type="hidden" name="alocar_garantia" value="1">
+      <label for="alocacoes-garantia">Informe uma linha por OS no formato número da OS;valor recebido.</label>
+      <textarea id="alocacoes-garantia" name="alocacoes" required maxlength="8000" class="form-control mb-2" placeholder="OS-4732;18,00"></textarea>
+      <button class="btn btn-primary">Confirmar distribuição e conciliar</button>
+    </form>
+  </details>
+  {% endif %}
   <section class="card conciliacao-opcao mb-3" data-conteudo-painel="ignorar" hidden>
     <div class="card-header"><strong>Ignorar como movimento não empresarial</strong></div>
     <div class="card-body">

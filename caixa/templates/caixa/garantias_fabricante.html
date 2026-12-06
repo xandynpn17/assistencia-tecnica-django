@@ -125,6 +125,16 @@
     </div>
   </div>
 
+  {% if garantias_sem_cobranca %}
+  <div class="card mb-3"><div class="card-body">
+    <h2 class="h5">Faturamento pendente</h2>
+    <ul class="mb-0">
+      {% for ordem in garantias_sem_cobranca %}
+      <li><a href="{{ ordem.get_absolute_url }}?tab=servicos">{{ ordem.numero_os }} · {{ ordem.marca_equipamento }} {{ ordem.modelo_equipamento }}</a> — conferir regra ou informar valor.</li>
+      {% endfor %}
+    </ul>
+  </div></div>
+  {% endif %}
   <div class="card garantia-filtros-card">
     <div class="card-header bg-white"><strong>Filtros de faturamento</strong></div>
     <div class="card-body">

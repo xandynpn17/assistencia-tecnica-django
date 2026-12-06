@@ -44,6 +44,16 @@ def pendencias_operacionais(empresa, *, hoje=None, mostrar_financeiro=False):
             prontos.append({'ordem': ordem, 'quando': data, 'responsavel': ordem.tecnico_responsavel, 'motivo': 'Pronto, aguardando retirada'})
     juntar('prontos', 'Equipamentos prontos aguardando', prontos)
 
+    pecas_garantia = []
+    for ordem in abertas.filter(status__in=["pedir_peca_garantia", "peca_garantia_solicitada"]).select_related("tecnico_responsavel"):
+        registro = ordem.linhas_trabalho.filter(status="pedir_peca_garantia").order_by("-pk").first()
+        pecas_garantia.append({
+            "ordem": ordem, "quando": timezone.localtime(registro.criado_em).date() if registro else hoje,
+            "responsavel": ordem.tecnico_responsavel, "aba": "linhas",
+            "motivo": f"{ordem.get_status_display()} · {registro.descricao}" if registro else ordem.get_status_display(),
+        })
+    juntar("pecas_garantia", "Peças em garantia", pecas_garantia)
+
     compras = []
     compras_qs = PedidoCompra.objects.filter(empresa=empresa).exclude(status__in=PedidoCompra.STATUS_TERMINAIS).select_related('ordem', 'criado_por').annotate(
         recebido_ativo=Sum('recebimentos__quantidade', filter=Q(recebimentos__estornado_em__isnull=True))
@@ -55,11 +65,20 @@ def pendencias_operacionais(empresa, *, hoje=None, mostrar_financeiro=False):
             continue
         data = pedido.data_prevista or timezone.localtime(pedido.criado_em).date()
         limite = 0 if pedido.data_prevista else config.dias_compra_pendente
-        if (hoje - data).days >= limite:
-            compras.append({'ordem': pedido.ordem, 'quando': data, 'responsavel': pedido.criado_por, 'motivo': f'{pedido.numero_oc or "Pedido"} · {pedido.get_status_display()}'})
+        if pedido.status == "aguardando_agrupar" or (hoje - data).days >= limite:
+            fornecedor = f" · {pedido.fornecedor_nome}" if pedido.fornecedor_nome else ""
+            compras.append({'ordem': pedido.ordem, 'quando': data, 'responsavel': pedido.criado_por, 'aba': 'pedidos', 'motivo': f'{pedido.numero_oc or "Pedido"} · {pedido.get_status_display()}{fornecedor}'})
     juntar('compras', 'Compras pendentes', compras)
 
     if mostrar_financeiro:
+        pendentes_fabricante = OrdemServico.objects.filter(
+            empresa=empresa, tipo_reparo="Garantia", fechada=True, auditoria_garantia__conta_receber__isnull=True,
+        ).order_by("-data_conclusao", "-pk")
+        juntar("garantias_sem_valor", "Garantias sem cobrança gerada", [
+            {"ordem": ordem, "quando": timezone.localtime(ordem.data_conclusao).date() if ordem.data_conclusao else hoje,
+             "responsavel": None, "aba": "servicos", "motivo": "Identificar a marca, a regra ou o valor do fabricante"}
+            for ordem in pendentes_fabricante
+        ])
         fabricante = []
         cobrancas = ContaReceber.objects.filter(empresa=empresa, tipo_origem='garantia_fabricante', status__in=['aberta', 'parcial', 'vencida']).select_related('ordem_servico').order_by('vencimento').iterator(chunk_size=500)
         for conta in cobrancas:

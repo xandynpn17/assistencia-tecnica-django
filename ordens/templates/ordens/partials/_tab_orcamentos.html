@@ -17,6 +17,17 @@
         </div>
 
         <div class="card-modern-body border-bottom py-2">
+            <div class="d-flex flex-wrap mb-2">
+                {% for proposta in alternativas_orcamento %}
+                <a class="btn btn-sm {% if proposta.pk == orcamento.pk %}btn-primary{% else %}btn-outline-primary{% endif %} mr-2" href="?tab=orcamentos&amp;orcamento={{ proposta.pk }}">Proposta {{ proposta.numero }}</a>
+                {% endfor %}
+                {% if alternativas_orcamento|length < 2 and not ordem.fechada and pode_editar_orcamento %}
+                <form method="post" action="{% url 'orcamentos:criar_orcamento' ordem.pk %}">
+                    {% csrf_token %}<input type="hidden" name="alternativa" value="1">
+                    <button class="btn btn-sm btn-outline-primary">Criar segunda proposta</button>
+                </form>
+                {% endif %}
+            </div>
             <div class="d-flex justify-content-between align-items-start flex-wrap" style="gap: 12px;">
                 <div>
                     <h6 class="mb-1">Painel operacional do orçamento</h6>
@@ -40,7 +51,7 @@
                     </small>
                     <div class="small text-muted mt-1">
                         <span class="mr-3"><strong>Descrição:</strong> {{ orcamento.descricao|default:"-" }}</span>
-                        <span><strong>Total:</strong> R$ {{ orcamento.valor_total|default:0|floatformat:2 }}</span>
+                        {% if not orcamento_oculta_valores_fabricante %}<span><strong>Total:</strong> R$ {{ orcamento.valor_total|default:0|floatformat:2 }}</span>{% endif %}
                     </div>
                     <div class="d-flex flex-wrap mt-2" style="gap:8px;">
                         <div class="border rounded px-3 py-2 bg-light">
@@ -54,12 +65,14 @@
                     </div>
                 </div>
                 <div class="d-flex flex-wrap justify-content-end" style="gap:8px;">
+                    {% if not orcamento_oculta_valores_fabricante %}
                     <a href="{% url 'orcamentos:imprimir_orcamento' orcamento.id %}" target="_blank" class="btn btn-sm btn-outline-secondary">
                         <i class="fas fa-print mr-1"></i> Imprimir orçamento da OS
                     </a>
                     <form method="post" action="{% url 'ordens:notificar_cliente_ordem' ordem.id 'orcamento' %}" class="mb-0">
                         {% csrf_token %}
                         <input type="hidden" name="canal" value="whatsapp">
+                        <input type="hidden" name="orcamento_id" value="{{ orcamento.pk }}">
                         <input type="hidden" name="next_tab" value="orcamentos">
                         <button type="submit" class="btn btn-sm btn-outline-success" {% if not orcamento_pode_enviar %}disabled{% endif %}>
                             <i class="fab fa-whatsapp mr-1"></i> Enviar ao cliente no WhatsApp
@@ -68,11 +81,13 @@
                     <form method="post" action="{% url 'ordens:notificar_cliente_ordem' ordem.id 'orcamento' %}" class="mb-0">
                         {% csrf_token %}
                         <input type="hidden" name="canal" value="email">
+                        <input type="hidden" name="orcamento_id" value="{{ orcamento.pk }}">
                         <input type="hidden" name="next_tab" value="orcamentos">
                         <button type="submit" class="btn btn-sm btn-outline-primary" {% if not orcamento_pode_enviar or not ordem.cliente.email %}disabled{% endif %}>
                             <i class="fas fa-envelope mr-1"></i> Enviar ao cliente por e-mail
                         </button>
                     </form>
+                    {% endif %}
                 </div>
             </div>
         </div>
@@ -138,15 +153,19 @@
                     <tbody>
                         {% for item in orcamento_itens %}
                         <tr>
-                            <td><input type="checkbox" name="itens_selecionados" value="{{ item.id }}" data-total="{{ item.total|unlocalize }}"></td>
+                            <td><input type="checkbox" name="itens_selecionados" value="{{ item.id }}" data-total="{% if item.responsavel_cobranca != 'fabricante' or pode_gerir_garantia %}{{ item.total|unlocalize }}{% else %}0{% endif %}"></td>
                             <td>{{ item.ean }}</td>
                             <td>{{ item.nome }}</td>
                             <td>{{ item.descricao }}</td>
+                            {% if item.responsavel_cobranca != 'fabricante' or pode_gerir_garantia %}
                             <td>R$ {{ item.valor_unitario|floatformat:2 }}</td>
                             <td>R$ {{ item.desconto_valor|floatformat:2 }}</td>
                             <td>{{ item.desconto_percentual|floatformat:2 }}%</td>
                             <td>{{ item.quantidade }}</td>
                             <td>{{ item.total|floatformat:2 }}</td>
+                            {% else %}
+                            <td>—</td><td>—</td><td>—</td><td>{{ item.quantidade }}</td><td>—</td>
+                            {% endif %}
                             <td>
                                 {% if item.status == "aprovado" %}
                                     <span class="badge badge-success">Aprovado</span>

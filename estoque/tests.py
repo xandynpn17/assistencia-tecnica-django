@@ -173,6 +173,16 @@ class ConsultaArtigosTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()["resultados"]), 1)
 
+    def test_busca_abreviada_prioriza_modelo_exato(self):
+        for nome in ("Capa iPhone 11 Pro", "Capa iPhone 11", "Capa iPhone 110"):
+            Produto.objects.create(empresa=self.empresa, nome=nome, ativo=True, permite_os=True)
+
+        resposta = self.client.get(reverse("estoque:api_consulta_artigos"), {"q": "cp ip 11"})
+
+        nomes = [item["nome"] for item in resposta.json()["resultados"]]
+        self.assertEqual(nomes[:2], ["Capa iPhone 11", "Capa iPhone 11 Pro"])
+        self.assertNotIn("Capa iPhone 110", nomes)
+
     def test_consulta_artigos_sem_termo_retorna_vazio(self):
         response = self.client.get(reverse("estoque:api_consulta_artigos"), {"q": ""})
         self.assertEqual(response.status_code, 200)

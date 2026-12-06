@@ -152,6 +152,7 @@
           <div class="checkout-card-body">
             <div class="checkout-search mb-3">
               <input type="search" id="checkoutBusca" class="form-control" placeholder="Cliente, número da OS, telefone, documento ou equipamento" value="{{ busca }}">
+              <button type="button" id="checkoutBuscaCompleta" class="btn btn-outline-primary btn-sm mt-1">Buscar em todas as OS</button>
               <button type="button" class="btn btn-outline-secondary" id="limparBusca">Limpar</button>
             </div>
             <div class="small text-muted mb-2">Depois da primeira seleção, o sistema mantém disponíveis somente OS do mesmo cliente.</div>
@@ -432,7 +433,23 @@
 
   function filtrar() {
     const termo = (busca.value || "").trim().toLowerCase();
-    rows.forEach(row => { row.hidden = Boolean(termo && !row.dataset.search.includes(termo)); });
+    rows.forEach(row => { row.hidden = Boolean(termo && !row.querySelector("input").checked && !row.dataset.search.includes(termo)); });
+  }
+
+  function buscaCompleta() {
+    const destino = new URL("{% url 'caixa:checkout_agrupado' %}", window.location.origin);
+    const termo = busca.value.trim();
+    if (termo) destino.searchParams.set("q", termo);
+    if (guia.value.trim()) destino.searchParams.set("guia", guia.value.trim());
+    const rascunho = form.querySelector("[name='rascunho_id']");
+    if (rascunho && rascunho.value) destino.searchParams.set("rascunho", rascunho.value);
+    const selecionadas = rows.filter(row => row.querySelector("input").checked);
+    destino.searchParams.set("contas", selecionadas.map(row => row.querySelector("input").value).join(","));
+    selecionadas.forEach(row => {
+      const contaId = row.querySelector("input").value;
+      destino.searchParams.set(`conta_valor_${contaId}`, row.querySelector(".checkout-amount input").value);
+    });
+    window.location.assign(destino);
   }
 
   async function pesquisarProdutos() {
@@ -485,6 +502,10 @@
     row.querySelector(".checkout-amount input").addEventListener("input", atualizarSelecao);
   });
   busca.addEventListener("input", filtrar);
+  document.getElementById("checkoutBuscaCompleta").addEventListener("click", buscaCompleta);
+  busca.addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); buscaCompleta(); }
+  });
   document.getElementById("checkoutProdutoPesquisar").addEventListener("click", pesquisarProdutos);
   produtoBusca.addEventListener("keydown", event => {
     if (event.key === "Enter") { event.preventDefault(); pesquisarProdutos(); }

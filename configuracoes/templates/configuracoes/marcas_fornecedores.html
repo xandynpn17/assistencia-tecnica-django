@@ -254,6 +254,19 @@
           <strong>Leitura desta tabela:</strong> "Valor pago" e o que a marca paga para sua empresa. "Repasse tecnico" e a base interna que pode ser usada no calculo da mao de obra/comissao do tecnico.
         </div>
         <h6 class="mb-3">Itens de mao de obra da marca: {{ marca_em_edicao.nome }}</h6>
+        <details class="mb-3" {% if tabela_mao_obra %}open{% endif %}>
+          <summary>Importar tabela CSV</summary>
+          <form method="post" class="mt-2">
+            {% csrf_token %}<input type="hidden" name="marca_id" value="{{ edit_marca_id }}">
+            <label for="tabela-mao-obra">Cole o CSV separado por ponto e vírgula. Use datas AAAA-MM-DD.</label>
+            <textarea id="tabela-mao-obra" name="tabela_mao_obra" rows="5" required class="form-control" placeholder="tipo_produto;linha_variante;modelo_referencia;troca_obrigatoria;valor_mao_obra;inicio_vigencia">{{ tabela_mao_obra }}</textarea>
+            {% if importacao_regras %}
+            <ul class="mt-2">{% for regra in importacao_regras %}<li>{{ regra.tipo_produto }} · {{ regra.linha_variante }} {{ regra.modelo_referencia }} · R$ {{ regra.valor_mao_obra|floatformat:2 }} · {{ regra.inicio_vigencia|date:"d/m/Y" }}</li>{% endfor %}</ul>
+            <button class="btn btn-sm btn-primary" name="form_type" value="regra_importar_csv">Confirmar importação</button>
+            {% endif %}
+            <button class="btn btn-sm btn-outline-primary" name="form_type" value="regra_prever_csv">Revisar linhas</button>
+          </form>
+        </details>
         <form method="post" class="mb-3">
           {% csrf_token %}
           <input type="hidden" name="form_type" value="{% if edit_regra_id %}regra_edit{% else %}regra_add{% endif %}">
@@ -263,6 +276,9 @@
           {% endif %}
           <div class="row">
             <div class="col-md-4">{{ regra_form.tipo_produto.label_tag }}{{ regra_form.tipo_produto }}</div>
+            <div class="col-md-4">{{ regra_form.linha_variante.label_tag }}{{ regra_form.linha_variante }}</div>
+            <div class="col-md-4">{{ regra_form.modelo_referencia.label_tag }}{{ regra_form.modelo_referencia }}</div>
+            <div class="col-md-4">{{ regra_form.troca_obrigatoria }} {{ regra_form.troca_obrigatoria.label_tag }}</div>
             <div class="col-md-2">{{ regra_form.valor_mao_obra.label_tag }}{{ regra_form.valor_mao_obra }}</div>
             <div class="col-md-2">{{ regra_form.valor_mao_obra_tecnico.label_tag }}{{ regra_form.valor_mao_obra_tecnico }}</div>
             <div class="col-md-2">{{ regra_form.modalidade_pagamento.label_tag }}{{ regra_form.modalidade_pagamento }}</div>
@@ -294,7 +310,7 @@
             <tbody>
               {% for r in regras_marca %}
               <tr>
-                <td>{{ r.tipo_produto_label }}</td>
+                <td>{{ r.tipo_produto_label }}{% if r.linha_variante %} · {{ r.linha_variante }}{% endif %}{% if r.modelo_referencia %} · {{ r.modelo_referencia }}{% endif %}{% if r.troca_obrigatoria %} · Troca obrigatória{% endif %}</td>
                 <td>R$ {{ r.valor_mao_obra|floatformat:2 }}</td>
                 <td>R$ {{ r.valor_mao_obra_tecnico|floatformat:2 }}</td>
                 <td>{{ r.get_modalidade_pagamento_display }}</td>

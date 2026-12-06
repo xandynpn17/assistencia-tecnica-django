@@ -35,6 +35,7 @@ def obter_criterio_comissao_os(config=None) -> str:
     if criterio not in {
         ConfiguracaoSistema.COMISSAO_CRITERIO_OS_PRONTO,
         ConfiguracaoSistema.COMISSAO_CRITERIO_OS_ENTREGUE,
+        ConfiguracaoSistema.COMISSAO_CRITERIO_ENTREGA_CONFIRMADA,
     }:
         return ConfiguracaoSistema.COMISSAO_CRITERIO_OS_PRONTO
     return criterio
@@ -57,7 +58,7 @@ def usar_bonus_produto(config=None) -> bool:
 
 def status_apuracao_comissao_os(config=None):
     criterio = obter_criterio_comissao_os(config=config)
-    if criterio == ConfiguracaoSistema.COMISSAO_CRITERIO_OS_ENTREGUE:
+    if criterio in {ConfiguracaoSistema.COMISSAO_CRITERIO_OS_ENTREGUE, ConfiguracaoSistema.COMISSAO_CRITERIO_ENTREGA_CONFIRMADA}:
         return {"concluida"}
     return {"pronto_contactado", "concluida"}
 
@@ -94,6 +95,9 @@ def _ordem_tem_item_aprovado(ordem) -> bool:
 
 def ordem_qualifica_comissao_servico(ordem, config=None) -> bool:
     config = config or _config_comissao()
+    criterio = obter_criterio_comissao_os(config=config)
+    if criterio == ConfiguracaoSistema.COMISSAO_CRITERIO_ENTREGA_CONFIRMADA and not ordem.data_assinatura_saida:
+        return False
     statuses_validos = status_apuracao_comissao_os(config=config)
     return (
         _texto_preenchido(ordem.relatorio_tecnico)
@@ -192,7 +196,7 @@ def _criar_comissao_idempotente(*, chave_unica: str, defaults: dict) -> bool:
         return False
 
     comissao, created = Comissao.objects.get_or_create(chave_unica=chave_unica, defaults=defaults)
-    if not created and comissao.status == "GERADA":
+    if not created and comissao.status == "GERADA" and not (comissao.dados_extras or {}).get("ajuste_manual_os"):
         campos_atualizaveis = [
             "tecnico",
             "ordem_servico",
@@ -367,7 +371,13 @@ def _regra_garantia_vigente(ordem):
     if not marca:
         return None
     data_ref = ordem.data_abertura.date() if getattr(ordem, "data_abertura", None) else timezone.localdate()
-    return RegraGarantiaMarca.buscar_regra_vigente(marca, ordem.tipo_equipamento, data_ref=data_ref)
+    regra = RegraGarantiaMarca.buscar_regra_vigente(
+        marca, ordem.tipo_equipamento, data_ref=data_ref,
+        modelo=ordem.modelo_equipamento, linha_variante=ordem.linha_garantia,
+    )
+    if regra and regra.troca_obrigatoria and ordem.tipo_reparacao != "substituicao":
+        return None
+    return regra
 
 
 def _mapa_comissao_fixa_garantia(ordem, fontes):
@@ -457,6 +467,13 @@ def processar_evento_servico_finalizado(ordem, evento: str = "SERVICO_FINALIZADO
     config = _config_comissao()
     if not ordem_qualifica_comissao_servico(ordem, config=config):
         return 0
+    criterio = obter_criterio_comissao_os(config=config)
+    if criterio == ConfiguracaoSistema.COMISSAO_CRITERIO_ENTREGA_CONFIRMADA:
+        data_producao = timezone.localdate(ordem.data_assinatura_saida)
+    elif criterio == ConfiguracaoSistema.COMISSAO_CRITERIO_OS_PRONTO:
+        data_producao = _data_pronto(ordem) or timezone.localdate()
+    else:
+        data_producao = timezone.localdate(ordem.data_conclusao) if ordem.data_conclusao else timezone.localdate()
 
     tipos_habilitados = _normalizar_tipos_filtro(tipos)
     if not usar_comissao_pecas(config=config):
@@ -490,7 +507,7 @@ def processar_evento_servico_finalizado(ordem, evento: str = "SERVICO_FINALIZADO
             percentual = _percentual_servico_tecnico(tecnico)
             valor_comissao = Decimal("0.00")
             valor_base_comissao = base
-            dados_extras = {"tipo_item": tipo_item, "origem_comissao": "os"}
+            dados_extras = {"tipo_item": tipo_item, "origem_comissao": "os", "data_producao": data_producao.isoformat()}
             if valor_fixo_garantia is not None:
                 valor_comissao = valor_fixo_garantia
                 valor_base_comissao = valor_fixo_garantia
@@ -518,6 +535,7 @@ def processar_evento_servico_finalizado(ordem, evento: str = "SERVICO_FINALIZADO
                         "percentual": percentual,
                         "valor_comissao": valor_comissao,
                         "evento_gerador": evento,
+                        "competencia": _competencia_do_dia(data_producao),
                         "status": "GERADA",
                         "dados_extras": dados_extras,
                     },
@@ -548,8 +566,9 @@ def processar_evento_servico_finalizado(ordem, evento: str = "SERVICO_FINALIZADO
                     "percentual": percentual_peca,
                     "valor_comissao": valor_comissao,
                     "evento_gerador": evento,
+                    "competencia": _competencia_do_dia(data_producao),
                     "status": "GERADA",
-                    "dados_extras": {"tipo_item": tipo_item, "origem_comissao": "os"},
+                    "dados_extras": {"tipo_item": tipo_item, "origem_comissao": "os", "data_producao": data_producao.isoformat()},
                 },
             )
             total_criadas += int(created)

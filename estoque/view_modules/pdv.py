@@ -2,7 +2,10 @@
 
 from django.contrib import messages
 from django.contrib.auth import get_user_model
-from django.db.models import Q, Sum
+import re
+import unicodedata
+
+from django.db.models import Case, IntegerField, Q, Sum, Value, When
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -96,7 +99,7 @@ def consulta_artigos(request):
 @role_required(ORDER_ROLES)
 def api_consulta_artigos(request):
     empresa = obter_empresa_ativa(request, strict=False)
-    q = (request.GET.get("q") or "").strip()
+    q = (request.GET.get("q") or "").strip()[:120]
     try:
         page = max(1, int(request.GET.get("page") or "1"))
     except ValueError:
@@ -105,16 +108,36 @@ def api_consulta_artigos(request):
     if len(q) < 2:
         return JsonResponse({"resultados": [], "page": 1, "has_next": False, "has_prev": False, "total": 0})
     produtos = filtrar_queryset_empresa(Produto.objects.ativos().nao_servicos().filter(permite_os=True), empresa)
-    q_low = q.lower()
-    if q_low.isdigit():
-        produtos = produtos.filter(Q(id=int(q_low)) | Q(ean__icontains=q) | Q(sku__icontains=q) | Q(nome__icontains=q) | Q(modelos_compativeis__icontains=q))
-    else:
-        produtos = produtos.filter(Q(nome__icontains=q) | Q(ean__icontains=q) | Q(sku__icontains=q) | Q(modelos_compativeis__icontains=q))
+    exato = Q(ean__iexact=q) | Q(sku__iexact=q)
+    if q.isascii() and q.isdigit() and len(q) <= 18:
+        exato |= Q(pk=int(q))
+    abreviacoes = {"cp": "capa", "ip": "iphone", "pel": "película"}
+    termos = re.findall(r"\w+", q.lower())[:10]
+    filtro = Q()
+    for termo in termos:
+        palavra = abreviacoes.get(termo, termo)
+        if termo.isdigit():
+            padrao = rf"(^|[^0-9]){re.escape(termo)}([^0-9]|$)"
+            trecho = Q(nome__iregex=padrao) | Q(modelos_compativeis__iregex=padrao)
+        else:
+            acentos = {"a": "[aàáâãä]", "e": "[eèéêë]", "i": "[iìíîï]", "o": "[oòóôõö]", "u": "[uùúûü]", "c": "[cç]"}
+            normalizada = "".join(c for c in unicodedata.normalize("NFD", palavra) if not unicodedata.combining(c))
+            padrao = "".join(acentos.get(c, re.escape(c)) for c in normalizada)
+            trecho = Q(nome__iregex=padrao) | Q(modelos_compativeis__iregex=padrao)
+        if not termo.isdigit() or len(termos) == 1:
+            trecho |= Q(ean__icontains=termo) | Q(sku__icontains=termo)
+        filtro &= trecho
+    produtos = produtos.filter(exato | filtro if termos else exato)
+    modelo = " ".join(abreviacoes.get(t, t) for t in termos if t not in {"cp", "capa", "pel", "película"})
+    prioridades = [When(exato, then=Value(0)), When(nome__iexact=q, then=Value(1))]
+    if modelo:
+        prioridades.append(When(Q(modelos_compativeis__iexact=modelo) | Q(nome__iendswith=" " + modelo), then=Value(2)))
     inicio = (page - 1) * page_size
     fim = inicio + page_size
     total = produtos.count()
     data = list(
-        produtos.order_by("nome")
+        produtos.annotate(prioridade_busca=Case(*prioridades, default=Value(3), output_field=IntegerField()))
+        .order_by("prioridade_busca", "nome", "pk")
         .values(
             "id",
             "nome",

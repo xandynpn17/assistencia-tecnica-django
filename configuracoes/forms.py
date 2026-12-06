@@ -1002,7 +1002,10 @@ class ConfiguracaoSistemaForm(forms.ModelForm):
         self.fields["rodape_relatorio"].help_text = "Texto padrao exibido no final do relatorio tecnico."
         self.fields["enviar_whatsapp_abertura_os"].help_text = "Permite desligar somente a mensagem automática de abertura, sem afetar a assinatura digital."
         self.fields["mensagem_abertura_whatsapp"].help_text = "Mensagem padrão enviada quando a OS é criada e o envio automático estiver ativo."
-        self.fields["comissao_criterio_os"].help_text = "Define quando a comissão técnica mensal entra na apuração: OS pronta/contactada ou apenas OS entregue."
+        self.fields["comissao_criterio_os"].help_text = (
+            "Use OS pronta/contactada para apurar na produção ou Entrega efetivamente registrada "
+            "para apurar só após registrar a entrega. OS entregue/concluída mantém o critério antigo."
+        )
         self.fields["comissao_aplicar_pecas"].help_text = "Ative apenas se sua operação pagar comissão sobre peças aplicadas na OS."
         self.fields["comissao_bonus_retirada_ativo"].help_text = "Mantém o bônus por retirada rápida disponível. Recomendado deixar desligado no modelo atual."
         self.fields["comissao_bonus_produto_ativo"].help_text = "Liga ou desliga o bônus comercial por produto na venda a mostrador, sem apagar os valores cadastrados nos itens."
@@ -1337,6 +1340,9 @@ class RegraGarantiaMarcaForm(forms.ModelForm):
         fields = [
             "marca",
             "tipo_produto",
+            "linha_variante",
+            "modelo_referencia",
+            "troca_obrigatoria",
             "valor_mao_obra",
             "valor_mao_obra_tecnico",
             "modalidade_pagamento",
