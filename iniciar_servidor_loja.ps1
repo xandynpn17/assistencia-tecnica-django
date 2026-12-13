@@ -46,6 +46,8 @@ $envFile = Join-Path $projectRoot $EnvPath
 $waitress = Join-Path $projectRoot ".venv\Scripts\waitress-serve.exe"
 $logsDir = Join-Path $projectRoot "logs"
 $logFile = Join-Path $logsDir "servidor-loja.log"
+$stdoutLog = Join-Path $logsDir "servidor-loja-saida.log"
+$stderrLog = Join-Path $logsDir "servidor-loja-erro.log"
 
 New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
 if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 10MB) {
@@ -70,5 +72,24 @@ while (-not (Test-TcpPort -HostName $dbHost -Port $dbPort)) {
 
 Set-Location -LiteralPath $projectRoot
 "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] Iniciando ABGest na porta $PortaHttp." | Add-Content -LiteralPath $logFile
-& $waitress "--listen=0.0.0.0:$PortaHttp" "--threads=8" "--channel-timeout=120" "assistencia.wsgi:application" *>> $logFile
-exit $LASTEXITCODE
+$waitressArgs = @(
+    "--listen=0.0.0.0:$PortaHttp",
+    "--threads=8",
+    "--channel-timeout=120",
+    "assistencia.wsgi:application"
+)
+
+# O Waitress registra mensagens INFO no stderr. Start-Process mantem esse canal
+# separado, evitando que o Windows PowerShell 5.1 trate uma mensagem normal de
+# inicializacao como NativeCommandError e encerre o servidor.
+$serverProcess = Start-Process `
+    -FilePath $waitress `
+    -ArgumentList $waitressArgs `
+    -WorkingDirectory $projectRoot `
+    -NoNewWindow `
+    -Wait `
+    -PassThru `
+    -RedirectStandardOutput $stdoutLog `
+    -RedirectStandardError $stderrLog
+
+exit $serverProcess.ExitCode

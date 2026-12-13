@@ -107,6 +107,8 @@ valida o banco pelas credenciais ja gravadas e nao pede a senha tecnica do Postg
 - tarefa do servidor: `ABGestServidorLocal`;
 - tarefa de backup: `ABGestBackupDiario`;
 - log do servidor: `C:\ABGest\assistencia\logs\servidor-loja.log`;
+- saida do Waitress: `C:\ABGest\assistencia\logs\servidor-loja-saida.log`;
+- diagnostico do Waitress: `C:\ABGest\assistencia\logs\servidor-loja-erro.log`;
 - configuracao local: `C:\ABGest\assistencia\.env.local`;
 - credenciais tecnicas: `C:\ABGest\CREDENCIAIS-RECUPERACAO.txt`;
 - backup do arquivo `hosts`: `C:\Windows\System32\drivers\etc\hosts.abgest.bak`.
