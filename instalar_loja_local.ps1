@@ -54,6 +54,31 @@ function ConvertFrom-SecureValue {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
+function Read-ConfirmedAdminPassword {
+    param([string]$UserName)
+
+    while ($true) {
+        $firstSecure = Read-Host "Crie a senha inicial do usuario '$UserName' (minimo de 8 caracteres)" -AsSecureString
+        $first = ConvertFrom-SecureValue $firstSecure
+        if ($first.Length -lt 8) {
+            Write-Warning "A senha nao pode ficar vazia e precisa ter pelo menos 8 caracteres. Tente novamente."
+            continue
+        }
+
+        $confirmSecure = Read-Host "Digite a mesma senha novamente para confirmar" -AsSecureString
+        $confirm = ConvertFrom-SecureValue $confirmSecure
+        if ($first -cne $confirm) {
+            Write-Warning "As senhas nao coincidem. Tente novamente."
+            $first = $null
+            $confirm = $null
+            continue
+        }
+
+        $confirm = $null
+        return $first
+    }
+}
+
 function Invoke-Checked {
     param([string]$FilePath, [string[]]$Arguments, [string]$FailureMessage)
     & $FilePath @Arguments
@@ -192,6 +217,12 @@ if ((Test-Path -LiteralPath $existingEnv) -and $AtualizarExistente) {
     if ($existingSettings["DJANGO_DB_USER"]) { $UsuarioBanco = $existingSettings["DJANGO_DB_USER"] }
     if ($existingSettings["DJANGO_DB_PORT"]) { $PortaPostgres = [int]$existingSettings["DJANGO_DB_PORT"] }
 }
+$resumeWithAppCredentials = (
+    $AtualizarExistente -and
+    $existingSettings["DJANGO_DB_NAME"] -and
+    $existingSettings["DJANGO_DB_USER"] -and
+    $existingSettings["DJANGO_DB_PASSWORD"]
+)
 foreach ($dbIdentifier in @($NomeBanco, $UsuarioBanco)) {
     if ($dbIdentifier -notmatch '^[a-z][a-z0-9_]{2,62}$') {
         throw "Nome de banco/usuario salvo e invalido: '$dbIdentifier'."
@@ -249,44 +280,57 @@ while (-not (Test-TcpPort -HostName "127.0.0.1" -Port $PortaPostgres)) {
     Start-Sleep -Seconds 2
 }
 
-if (-not $postgresAdminPassword) {
-    $secureAdminPassword = Read-Host "Digite a senha do usuario postgres criada na instalacao do PostgreSQL" -AsSecureString
-    $postgresAdminPassword = ConvertFrom-SecureValue $secureAdminPassword
-    if (-not $postgresAdminPassword) { throw "A senha do PostgreSQL e obrigatoria." }
-}
+$appDbPassword = if ($existingSettings["DJANGO_DB_PASSWORD"]) {
+    $existingSettings["DJANGO_DB_PASSWORD"]
+} else { New-RandomSecret -Bytes 30 }
 
-$env:PGPASSWORD = $postgresAdminPassword
-try {
-    $testOutput = & $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1" 2>&1
-    if ($LASTEXITCODE -ne 0 -or (($testOutput | Out-String).Trim() -ne "1")) {
-        throw "Nao foi possivel autenticar no PostgreSQL como usuario postgres. Confira a senha."
+if ($resumeWithAppCredentials) {
+    $env:PGPASSWORD = $appDbPassword
+    try {
+        $resumeOutput = & $psql -h 127.0.0.1 -p $PortaPostgres -U $UsuarioBanco -d $NomeBanco -tAc "SELECT 1" 2>&1
+        if ($LASTEXITCODE -ne 0 -or (($resumeOutput | Out-String).Trim() -ne "1")) {
+            throw "A instalacao existente foi encontrada, mas o banco nao aceitou as credenciais salvas. Nenhum dado foi alterado."
+        }
+        Write-Host "Instalacao existente validada. Retomando sem solicitar a senha tecnica do PostgreSQL..."
+    } finally {
+        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+    }
+} else {
+    if (-not $postgresAdminPassword) {
+        $secureAdminPassword = Read-Host "Digite a senha do usuario postgres criada na instalacao do PostgreSQL" -AsSecureString
+        $postgresAdminPassword = ConvertFrom-SecureValue $secureAdminPassword
+        if (-not $postgresAdminPassword) { throw "A senha do PostgreSQL e obrigatoria." }
     }
 
-    $appDbPassword = if ($existingSettings["DJANGO_DB_PASSWORD"]) {
-        $existingSettings["DJANGO_DB_PASSWORD"]
-    } else { New-RandomSecret -Bytes 30 }
+    $env:PGPASSWORD = $postgresAdminPassword
+    try {
+        $testOutput = & $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1" 2>&1
+        if ($LASTEXITCODE -ne 0 -or (($testOutput | Out-String).Trim() -ne "1")) {
+            throw "Nao foi possivel autenticar no PostgreSQL como usuario postgres. Confira a senha."
+        }
 
-    $roleExists = (& $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname='$UsuarioBanco'" 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "Falha ao consultar usuarios do PostgreSQL." }
-    $dbExists = (& $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$NomeBanco'" 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "Falha ao consultar bancos do PostgreSQL." }
-    if (-not $AtualizarExistente -and ($roleExists -eq "1" -or $dbExists -eq "1")) {
-        throw "O banco ou usuario '$NomeBanco/$UsuarioBanco' ja existe. Nada foi sobrescrito. Use nomes diferentes ou -AtualizarExistente."
-    }
+        $roleExists = (& $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1 FROM pg_roles WHERE rolname='$UsuarioBanco'" 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Falha ao consultar usuarios do PostgreSQL." }
+        $dbExists = (& $psql -h 127.0.0.1 -p $PortaPostgres -U postgres -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$NomeBanco'" 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Falha ao consultar bancos do PostgreSQL." }
+        if (-not $AtualizarExistente -and ($roleExists -eq "1" -or $dbExists -eq "1")) {
+            throw "O banco ou usuario '$NomeBanco/$UsuarioBanco' ja existe. Nada foi sobrescrito. Use nomes diferentes ou -AtualizarExistente."
+        }
 
-    if ($roleExists -eq "1") {
-        Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER ROLE `"$UsuarioBanco`" WITH LOGIN PASSWORD '$appDbPassword'") -FailureMessage "Falha ao atualizar o usuario do banco"
-    } else {
-        Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE ROLE `"$UsuarioBanco`" LOGIN PASSWORD '$appDbPassword'") -FailureMessage "Falha ao criar o usuario do banco"
-    }
+        if ($roleExists -eq "1") {
+            Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER ROLE `"$UsuarioBanco`" WITH LOGIN PASSWORD '$appDbPassword'") -FailureMessage "Falha ao atualizar o usuario do banco"
+        } else {
+            Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE ROLE `"$UsuarioBanco`" LOGIN PASSWORD '$appDbPassword'") -FailureMessage "Falha ao criar o usuario do banco"
+        }
 
-    if ($dbExists -ne "1") {
-        Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE `"$NomeBanco`" OWNER `"$UsuarioBanco`"") -FailureMessage "Falha ao criar o banco"
+        if ($dbExists -ne "1") {
+            Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE `"$NomeBanco`" OWNER `"$UsuarioBanco`"") -FailureMessage "Falha ao criar o banco"
+        }
+        Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER DATABASE `"$NomeBanco`" OWNER TO `"$UsuarioBanco`"") -FailureMessage "Falha ao definir o proprietario do banco"
+    } finally {
+        Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+        $postgresAdminPassword = $null
     }
-    Invoke-Checked -FilePath $psql -Arguments @("-h", "127.0.0.1", "-p", "$PortaPostgres", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "ALTER DATABASE `"$NomeBanco`" OWNER TO `"$UsuarioBanco`"") -FailureMessage "Falha ao definir o proprietario do banco"
-} finally {
-    Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-    $postgresAdminPassword = $null
 }
 
 Copy-Application -Source $sourceRoot -Destination $installRoot
@@ -351,9 +395,7 @@ try {
     $adminExists = (& $venvPython manage.py shell -c "from django.contrib.auth import get_user_model; print(int(get_user_model().objects.filter(username='$UsuarioAdministrador').exists()))" 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Falha ao verificar o administrador inicial." }
     if ($adminExists -ne "1") {
-        $adminSecure = Read-Host "Crie a senha inicial do usuario '$UsuarioAdministrador'" -AsSecureString
-        $adminPassword = ConvertFrom-SecureValue $adminSecure
-        if ($adminPassword.Length -lt 8) { throw "A senha do administrador precisa ter pelo menos 8 caracteres." }
+        $adminPassword = Read-ConfirmedAdminPassword -UserName $UsuarioAdministrador
         $env:DJANGO_SUPERUSER_PASSWORD = $adminPassword
         $env:DJANGO_SUPERUSER_EMAIL = $EmailAdministrador
         try {

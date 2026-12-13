@@ -95,6 +95,10 @@ Esse modo preserva banco, senha do banco, chave secreta e chave de recuperacao. 
 `-AtualizarExistente`, o instalador aborta ao encontrar uma instalacao ou banco ja
 existente.
 
+Se a primeira execucao for interrompida na criacao da senha do administrador, baixe
+a versao atual do instalador e execute novamente com `-AtualizarExistente`. A retomada
+valida o banco pelas credenciais ja gravadas e nao pede a senha tecnica do PostgreSQL.
+
 ## Diagnostico
 
 - tarefa do servidor: `ABGestServidorLocal`;
