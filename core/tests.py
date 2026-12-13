@@ -70,6 +70,15 @@ class LocalSessionSafetyTests(TestCase):
         self.assertEqual(Session.objects.count(), 0)
 
 
+class LoginBrandingTests(TestCase):
+    def test_login_usa_logo_do_produto_abgest(self):
+        response = self.client.get(reverse("core:login"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "adminlte/img/abgest_login_logo.png")
+        self.assertNotContains(response, "adminlte/img/abtech_logo.png")
+
+
 class DashboardTests(TestCase):
     def setUp(self):
         user_model = get_user_model()
