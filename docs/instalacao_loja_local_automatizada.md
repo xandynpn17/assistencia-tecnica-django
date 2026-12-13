@@ -47,6 +47,9 @@ pedir:
 - a senha atual do usuario `postgres`, se o PostgreSQL ja estava instalado;
 - a senha que sera usada pelo administrador inicial `admin`.
 
+Se nenhum e-mail de administrador for informado por parametro, o instalador usa o
+endereco tecnico local `admin@abgest.local` para concluir a criacao do usuario.
+
 Ao terminar, o navegador abre em:
 
 ```text

@@ -396,10 +396,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Falha ao verificar o administrador inicial." }
     if ($adminExists -ne "1") {
         $adminPassword = Read-ConfirmedAdminPassword -UserName $UsuarioAdministrador
+        $adminEmailFinal = if ($EmailAdministrador) { $EmailAdministrador } else { "admin@abgest.local" }
         $env:DJANGO_SUPERUSER_PASSWORD = $adminPassword
-        $env:DJANGO_SUPERUSER_EMAIL = $EmailAdministrador
+        $env:DJANGO_SUPERUSER_EMAIL = $adminEmailFinal
         try {
-            Invoke-Checked -FilePath $venvPython -Arguments @("manage.py", "createsuperuser", "--noinput", "--username", $UsuarioAdministrador, "--email", $EmailAdministrador) -FailureMessage "Falha ao criar o administrador"
+            Invoke-Checked -FilePath $venvPython -Arguments @("manage.py", "createsuperuser", "--noinput", "--username", $UsuarioAdministrador, "--email", $adminEmailFinal) -FailureMessage "Falha ao criar o administrador"
         } finally {
             Remove-Item Env:DJANGO_SUPERUSER_PASSWORD -ErrorAction SilentlyContinue
             Remove-Item Env:DJANGO_SUPERUSER_EMAIL -ErrorAction SilentlyContinue
