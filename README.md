@@ -51,6 +51,17 @@ Esse script:
 - roda validacoes basicas;
 - deixa pronto para subir o sistema.
 
+Para uma **nova loja independente**, com instalacao automatica de PostgreSQL,
+inicializacao com o Windows, dominio local amigavel e backup diario, use:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\instalar_loja_local.ps1
+```
+
+Nos outros computadores da nova loja, use `configurar_cliente_loja.ps1` informando
+o IP do servidor. Veja o guia completo em
+`docs/instalacao_loja_local_automatizada.md`.
+
 Se quiser habilitar recuperacao local antes do login:
 
 ```powershell
